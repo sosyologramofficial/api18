@@ -1,22 +1,26 @@
 """
 Service Module - Self-Contained MyEdit Online Integration
 Integrates with myEditOnline services.
-Uses SpamOK temp mail for on-the-fly account registration and verification.
+Uses poofy.email temp mail for on-the-fly account registration and verification.
 Saves created accounts directly to the database.
 """
 import os
 import json
 import time
 import random
+import secrets
 import string
 import struct
 import re
 import base64
 import threading
 import atexit
+import ssl
+import urllib.parse
+import urllib.request
 from urllib.parse import quote
 import requests
-from typing import Union
+from typing import Union, Optional, List, Dict, Any
 from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -33,6 +37,7 @@ atexit.register(lambda: _shutdown_event.set())
 # MYEDIT API ENDPOINT'LERI VE SABITLER
 # ==============================================================================
 INIT_URL = "https://cse.cyberlink.com/cse/v2/init"
+MEMBER_INIT_URL = "https://mauth.cyberlink.com/member-auth/v1/init"
 SIGNUP_URL = "https://mauth.cyberlink.com/member-auth/public/sign-up"
 LOGIN_URL = "https://mauth.cyberlink.com/member-auth/public/sign-in"
 TOKEN_EXCHANGE_URL = "https://cse.cyberlink.com/cse/v2/getCseTokenByMember"
@@ -71,15 +76,15 @@ HEADERS = {
 }
 
 MEMBER_AUTH_PUB_KEY = (
-    "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAs+UBoDNErzXk+r2WdgWegRnXe"
-    "DdI9oMbT1x69OPiPIonPHjcHdd0X9t3BWDuhs7VIXOGYnd7ZiacG7461673sDTJ2Ue98C"
-    "M1XyzawyQ+8HxzW1BQw+L/3tYWhhMVhdo3sGdftCuY9SCgbvj6EksI4I2SaViv3/pIejK"
-    "PxfDtesK5h2TgDmKerjmcvVO6IqPgbVPB0zMCL7hkhODhPb+CpTyh/8h7v4892tCyuC83"
-    "LChioIPE7fZ531ERlWK9r1ggwgMuuDSE/uuv6bWp9XpN7zwKU95KAxyBTlDE0AtTLrXC/"
-    "w5yCQjaZZE09wW7tM68PUQAIcARO4E9WaNoiEzDQQIDAQAB"
+    "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtUnkrBbgQQLnHdk8d7LsDtC/rkQa9rTe7"
+    "ZHwqf7jT1fqMGKFqa/4ESplrcyd6xmqt5m65v+IXBxhNFaqPZOrfMTxD5Kg1ZhlecfytcLR2Tuzg6"
+    "MXVnDBzTJgU46rIRyzuippauieeoQZGNghxfDeOOveihZBYNwIYl3zK4DXZckm/Ils5wn3ZFEdJja"
+    "ZEV4JFj6vOMDlORmRoCCZZ1xYvIbjSbXdRM9XsPuOK99ucwS750xycVB4qkAzrUvfJLiBw4rQgA7s"
+    "g44/iMAlt2X71yLP6zYVVzuHQDcvQiWDJfymZfooPPehRf0cW+amWW4qmNsfhQVvY7AVijCBuC3QMw"
+    "IDAQAB"
 )
 MEMBER_AUTH_IV = b"CLMemberAuth"
-MEMBER_AUTH_KEY_ID = 1
+MEMBER_AUTH_KEY_ID = 2
 
 MEMBER_HEADERS = {
     "Accept": "application/json, text/plain, */*",
@@ -89,61 +94,73 @@ MEMBER_HEADERS = {
     "User-Agent": HEADERS["User-Agent"],
 }
 
-_TEMP_MAIL_BASE = "https://smtp-backend.abhi.at/api"
-_TEMP_MAIL_HEADERS = {
-    "accept": "*/*",
-    "content-type": "application/json",
-    "origin": "https://temp-mail.abhi.at",
-    "referer": "https://temp-mail.abhi.at/",
-    "user-agent": HEADERS["User-Agent"],
-}
-
 
 # ==============================================================================
 # RESIM MODEL CONFIGURATIONS
 # ==============================================================================
 IMAGE_MODELS_CONFIG = {
-    "gemini_2_5_flash": {
-        "name": "Nano Banana",
-        "vendor": "Google",
-        "actionId_prefix": "genimage_1_img_google_gemini2.5flash",
-        "promptLength": 2500,
-        "ref_img_limit": 3,
-        "supported_resolutions": ["1K"],
+    # ==========================================================================
+    # FEATURED (ANA LISTE)
+    # ==========================================================================
+    "gpt_image_2_6_sunburst": {
+        "name": "GPT Image 2.6 Sunburst",
+        "vendor": "OpenAI",
+        "actionId_prefix": "genimage_1_img_openai_gptimage2.6sunburst",
+        "promptLength": 32000,
+        "ref_img_limit": 16,
+        "supported_resolutions": ["1K", "2K"],
         "supported_aspect_ratios": ["1:1", "16:9", "9:16", "4:3", "3:4"],
         "credits": {
-            "none": {"1K": 2},
-            "enable": {"1K": 2}
+            "none": {"1K": 3, "2K": 6},
+            "enable": {"1K": 3, "2K": 6},
         },
-        "default_style": "Style_3003_Custom_Gemini"
+        "default_style": "Style_1003_Custom_ChatGPT",
+        "process_time": 90,
     },
-    "gemini_3_1_flash": {
-        "name": "Nano Banana 2",
-        "vendor": "Google",
-        "actionId_prefix": "genimage_1_img_google_gemini3.1flash",
-        "promptLength": 2500,
-        "ref_img_limit": 14,
-        "supported_resolutions": ["1K", "2K", "4K"],
+    "gpt_image_2_6_flare": {
+        "name": "GPT-Image-2.6 Flare",
+        "vendor": "OpenAI",
+        "actionId_prefix": "genimage_1_img_openai_gptimage2.6flare",
+        "promptLength": 32000,
+        "ref_img_limit": 16,
+        "supported_resolutions": ["1K", "2K"],
         "supported_aspect_ratios": ["1:1", "16:9", "9:16", "4:3", "3:4"],
         "credits": {
-            "none": {"1K": 3, "2K": 5, "4K": 7},
-            "enable": {"1K": 3, "2K": 5, "4K": 7}
+            "none": {"1K": 3, "2K": 6},
+            "enable": {"1K": 3, "2K": 6},
         },
-        "default_style": "Style_3002_Custom_Gemini"
+        "default_style": "Style_1004_Custom_ChatGPT",
+        "process_time": 90,
     },
-    "gemini_3_pro": {
-        "name": "Nano Banana Pro",
-        "vendor": "Google",
-        "actionId_prefix": "genimage_1_img_google_gemini3pro",
-        "promptLength": 2500,
-        "ref_img_limit": 14,
-        "supported_resolutions": ["1K", "2K", "4K"],
+    "gpt_image_2_5_sunburst": {
+        "name": "GPT Image 2.5 Sunburst",
+        "vendor": "OpenAI",
+        "actionId_prefix": "genimage_1_img_openai_gptimage2.5sunburst",
+        "promptLength": 32000,
+        "ref_img_limit": 16,
+        "supported_resolutions": ["1K", "2K"],
         "supported_aspect_ratios": ["1:1", "16:9", "9:16", "4:3", "3:4"],
         "credits": {
-            "none": {"1K": 6, "2K": 6, "4K": 12},
-            "enable": {"1K": 6, "2K": 6, "4K": 12}
+            "none": {"1K": 3, "2K": 6},
+            "enable": {"1K": 3, "2K": 6},
         },
-        "default_style": "Style_3001_Custom_Gemini"
+        "default_style": "Style_1003_Custom_ChatGPT",
+        "process_time": 90,
+    },
+    "gpt_image_2_5_flare": {
+        "name": "GPT-Image-2.5 Flare",
+        "vendor": "OpenAI",
+        "actionId_prefix": "genimage_1_img_openai_gptimage2.5flare",
+        "promptLength": 32000,
+        "ref_img_limit": 16,
+        "supported_resolutions": ["1K", "2K"],
+        "supported_aspect_ratios": ["1:1", "16:9", "9:16", "4:3", "3:4"],
+        "credits": {
+            "none": {"1K": 3, "2K": 6},
+            "enable": {"1K": 3, "2K": 6},
+        },
+        "default_style": "Style_1004_Custom_ChatGPT",
+        "process_time": 90,
     },
     "gpt_image_2": {
         "name": "GPT-Image-2",
@@ -155,11 +172,256 @@ IMAGE_MODELS_CONFIG = {
         "supported_aspect_ratios": ["1:1", "16:9", "9:16", "4:3", "3:4"],
         "credits": {
             "none": {"1K": 3, "2K": 6},
-            "enable": {"1K": 3, "2K": 6}
+            "enable": {"1K": 3, "2K": 6},
         },
-        "default_style": "Style_1002_Custom_ChatGPT"
-    }
+        "default_style": "Style_1002_Custom_ChatGPT",
+        "process_time": 90,
+    },
+    "gemini_3_pro": {
+        "name": "Gemini 3 Pro (Nano Banana Pro)",
+        "vendor": "Google",
+        "actionId_prefix": "genimage_1_img_google_gemini3pro",
+        "promptLength": 2500,
+        "ref_img_limit": 14,
+        "supported_resolutions": ["1K", "2K", "4K"],
+        "supported_aspect_ratios": ["1:1", "16:9", "9:16", "4:3", "3:4"],
+        "credits": {
+            "none": {"1K": 6, "2K": 6, "4K": 12},
+            "enable": {"1K": 6, "2K": 6, "4K": 12},
+        },
+        "default_style": "Style_3001_Custom_Gemini",
+        "process_time": 60,
+    },
+    "gemini_3_1_flash": {
+        "name": "Gemini 3.1 Flash (Nano Banana 2)",
+        "vendor": "Google",
+        "actionId_prefix": "genimage_1_img_google_gemini3.1flash",
+        "promptLength": 2500,
+        "ref_img_limit": 14,
+        "supported_resolutions": ["1K", "2K", "4K"],
+        "supported_aspect_ratios": ["1:1", "16:9", "9:16", "4:3", "3:4"],
+        "credits": {
+            "none": {"1K": 3, "2K": 5, "4K": 7},
+            "enable": {"1K": 3, "2K": 5, "4K": 7},
+        },
+        "default_style": "Style_3002_Custom_Gemini",
+        "process_time": 60,
+    },
+    "gemini_nanobanana_2_1": {
+        "name": "Gemini Nano Banana 2.1",
+        "vendor": "Google",
+        "actionId_prefix": "genimage_1_img_google_gemininanobanana2.1",
+        "promptLength": 2500,
+        "ref_img_limit": 14,
+        "supported_resolutions": ["1K", "2K", "4K"],
+        "supported_aspect_ratios": ["1:1", "16:9", "9:16", "4:3", "3:4"],
+        "credits": {
+            "none": {"1K": 3, "2K": 4, "4K": 8},
+            "enable": {"1K": 3, "2K": 4, "4K": 8},
+        },
+        "default_style": "Style_3004_Custom_Gemini",
+        "process_time": 60,
+    },
+    "seedream_5_pro": {
+        "name": "SeeDream 5.0 Pro",
+        "vendor": "ByteDance",
+        "actionId_prefix": "genimage_1_img_bytedance_seedream5.0pro",
+        "promptLength": 600,
+        "ref_img_limit": 10,
+        "supported_resolutions": ["1K", "2K"],
+        "supported_aspect_ratios": ["1:1", "16:9", "9:16", "4:3", "3:4"],
+        "credits": {
+            "none": {"1K": 3, "2K": 5},
+            "enable": {"1K": 3, "2K": 5},
+        },
+        "default_style": "Style_9001_Custom_Seedream",
+        "process_time": 120,
+    },
+    "flux_2_pro": {
+        "name": "Flux 2 Pro",
+        "vendor": "BlackForest",
+        "actionId_prefix": "genimage_1_img_blackforest_flux2pro",
+        "promptLength": 2500,
+        "ref_img_limit": 4,
+        "supported_resolutions": ["1K", "2K"],
+        "supported_aspect_ratios": ["1:1", "16:9", "9:16", "4:3", "3:4"],
+        "credits": {
+            "none": {"1K": 2, "2K": 5},
+            "enable": {"1K": 3, "2K": 6},
+        },
+        "default_style": "Style_7000_Custom_FluxAPI",
+        "process_time": 40,
+    },
+    "qwen_image_3_pro": {
+        "name": "Qwen Image 3.0 Pro",
+        "vendor": "Alibaba",
+        "actionId_prefix": "genimage_1_img_alibaba_qwenimage3.0pro",
+        "promptLength": 4500,
+        "ref_img_limit": 3,
+        "supported_resolutions": ["1K", "2K"],
+        "supported_aspect_ratios": ["1:1", "16:9", "9:16", "4:3", "3:4"],
+        "credits": {
+            "none": {"1K": 3, "2K": 5},
+            "enable": {"1K": 3, "2K": 5},
+        },
+        "default_style": "Style_001_Custom_QwenAPI",
+        "process_time": 100,
+    },
+    "qwen_image_3": {
+        "name": "Qwen Image 3.0",
+        "vendor": "Alibaba",
+        "actionId_prefix": "genimage_1_img_alibaba_qwenimage3.0",
+        "promptLength": 4500,
+        "ref_img_limit": 3,
+        "supported_resolutions": ["1K", "2K"],
+        "supported_aspect_ratios": ["1:1", "16:9", "9:16", "4:3", "3:4"],
+        "credits": {
+            "none": {"1K": 2, "2K": 3},
+            "enable": {"1K": 2, "2K": 3},
+        },
+        "default_style": "Style_000_Custom_QwenAPI",
+        "process_time": 100,
+    },
+
+    # ==========================================================================
+    # MORE MODELS (ALT LISTE)
+    # ==========================================================================
+    "gemini_3_1_flash_lite": {
+        "name": "Gemini 3.1 Flash Lite (Nano Banana 2 Lite)",
+        "vendor": "Google",
+        "actionId_prefix": "genimage_1_img_google_gemini3.1flashlite",
+        "promptLength": 2500,
+        "ref_img_limit": 14,
+        "supported_resolutions": ["1K"],
+        "supported_aspect_ratios": ["1:1", "16:9", "9:16", "4:3", "3:4"],
+        "credits": {
+            "none": {"1K": 2},
+            "enable": {"1K": 2},
+        },
+        "default_style": "Style_3003_Custom_Gemini",
+        "process_time": 60,
+    },
+    "gemini_2_5_flash": {
+        "name": "Gemini 2.5 Flash (Nano Banana)",
+        "vendor": "Google",
+        "actionId_prefix": "genimage_1_img_google_gemini2.5flash",
+        "promptLength": 2500,
+        "ref_img_limit": 3,
+        "supported_resolutions": ["1K"],
+        "supported_aspect_ratios": ["1:1", "16:9", "9:16", "4:3", "3:4"],
+        "credits": {
+            "none": {"1K": 2},
+            "enable": {"1K": 2},
+        },
+        "default_style": "Style_3000_Custom_Gemini",
+        "process_time": 30,
+    },
+    "seedream_5_lite": {
+        "name": "SeeDream 5.0 Lite",
+        "vendor": "ByteDance",
+        "actionId_prefix": "genimage_1_img_bytedance_seedream5.0lite",
+        "promptLength": 600,
+        "ref_img_limit": 14,
+        "supported_resolutions": ["2K", "3K"],
+        "supported_aspect_ratios": ["1:1", "16:9", "9:16", "4:3", "3:4"],
+        "credits": {
+            "none": {"2K": 3, "3K": 3},
+            "enable": {"2K": 3, "3K": 3},
+        },
+        "default_style": "Style_9000_Custom_Seedream",
+        "process_time": 60,
+    },
+    "gpt_image_1_5": {
+        "name": "GPT-Image-1.5",
+        "vendor": "OpenAI",
+        "actionId_prefix": "genimage_1_img_openai_gptimage1.5",
+        "promptLength": 2500,
+        "ref_img_limit": 16,
+        "supported_resolutions": ["1K"],
+        "supported_aspect_ratios": ["1:1", "16:9", "9:16", "4:3", "3:4"],
+        "credits": {
+            "none": {"1K": 3},
+            "enable": {"1K": 3},
+        },
+        "default_style": "Style_1001_Custom_ChatGPT",
+        "process_time": 30,
+    },
+    "z_image": {
+        "name": "Z-Image",
+        "vendor": "CyberLink",
+        "actionId_prefix": "genimage_1_img_cyberlink_zimageturbo",
+        "promptLength": 800,
+        "ref_img_limit": 0,
+        "supported_resolutions": ["1K", "2K"],
+        "supported_aspect_ratios": ["1:1", "16:9", "9:16", "4:3", "3:4"],
+        "credits": {
+            "none": {"1K": 1, "2K": 2},
+        },
+        "default_style": "Style_000_Custom_ZImage",
+        "process_time": 15,
+    },
+    "kling_o3": {
+        "name": "Kling O3",
+        "vendor": "Kling",
+        "actionId_prefix": "genimage_1_img_kling_o3",
+        "promptLength": 2500,
+        "ref_img_limit": 10,
+        "supported_resolutions": ["1K", "2K", "4K"],
+        "supported_aspect_ratios": ["1:1", "16:9", "9:16", "4:3", "3:4"],
+        "credits": {
+            "none": {"1K": 3, "2K": 3, "4K": 5},
+            "enable": {"1K": 3, "2K": 3, "4K": 5},
+        },
+        "default_style": "Style_5001_Custom_Kling",
+        "process_time": 60,
+    },
+    "kling_o1": {
+        "name": "Kling O1",
+        "vendor": "Kling",
+        "actionId_prefix": "genimage_1_img_kling_o1",
+        "promptLength": 2500,
+        "ref_img_limit": 10,
+        "supported_resolutions": ["1K", "2K"],
+        "supported_aspect_ratios": ["1:1", "16:9", "9:16", "4:3", "3:4"],
+        "credits": {
+            "none": {"1K": 3, "2K": 3},
+            "enable": {"1K": 3, "2K": 3},
+        },
+        "default_style": "Style_5000_Custom_Kling",
+        "process_time": 40,
+    },
+    "flux_dev": {
+        "name": "Flux Dev 1",
+        "vendor": "CyberLink",
+        "actionId_prefix": "genimage_1_img_cyberlink_fluxdev1",
+        "promptLength": 800,
+        "ref_img_limit": 0,
+        "supported_resolutions": ["1K"],
+        "supported_aspect_ratios": ["1:1", "16:9", "9:16", "4:3", "3:4"],
+        "credits": {
+            "none": {"1K": 1},
+        },
+        "default_style": "Style_047_None_Flux",
+        "process_time": 20,
+    },
+    "stable_diffusion": {
+        "name": "Stable Diffusion XL",
+        "vendor": "CyberLink",
+        "actionId_prefix": "genimage_1_img_cyberlink_stablediffusion",
+        "promptLength": 800,
+        "ref_img_limit": 1,
+        "supported_resolutions": ["1K"],
+        "supported_aspect_ratios": ["1:1", "16:9", "9:16", "4:3", "3:4"],
+        "credits": {
+            "none": {"1K": 1},
+            "enable": {"1K": 1},
+        },
+        "default_style": "Style_Default",
+        "effect_type": "TtiStyleRef",
+        "process_time": 15,
+    },
 }
+
 
 # Image Model ID Mapping (Frontend / API ID -> Backend Model ID)
 IMAGE_MODEL_MAPPING = {
@@ -183,62 +445,1053 @@ IMAGE_MODELS_CONFIG["NANO_BANANA_2"] = IMAGE_MODELS_CONFIG["gemini_3_1_flash"]
 IMAGE_MODELS_CONFIG["NANO_BANANA_PRO"] = IMAGE_MODELS_CONFIG["gemini_3_pro"]
 IMAGE_MODELS_CONFIG["GPT_IMAGE_2"] = IMAGE_MODELS_CONFIG["gpt_image_2"]
 
-
-# ==============================================================================
-# VIDEO MODEL CONFIGURATIONS
-# ==============================================================================
 VIDEO_MODELS_CONFIG = {
+    # ==========================================================================
+    # SEEDANCE (BytePlus)
+    # ==========================================================================
+    "seedance_2_0_fast": {
+        "name": "Seedance 2.0 Fast",
+        "model": "dreamina-seedance-2-0-fast-260128",
+        "vendor": "BytePlus",
+        "promptLength": 20000,
+        "supported_modes": ["TextToVideo", "ImageToVideo", "ReferenceToVideo"],
+        "supported_frame_modes": ["single", "startend"],
+        "supported_resolutions": ["480p", "720p"],
+        "supported_aspect_ratios": ["16:9", "9:16", "1:1", "4:3", "3:4"],
+        "supported_durations": list(range(4, 16)),
+        "duration_config": {'type': 'continuous', 'min': 4, 'max': 15, 'step': 1, 'default': 5},
+        "supported_resolutions_by_mode": {
+            "ImageToVideo": ["720p"],
+            "TextToVideo": ["480p", "720p"],
+            "ReferenceToVideo": ["480p", "720p"],
+        },
+        "action_id": "genvideo_1_sec_bytedance_seedance2.0fast_{sound}_{resolution}",
+        "action_id_i2v": "genvideo_1_sec_bytedance_custom_seedance2.0fast_{sound}_{frame_mode}_{resolution}",
+        "credit_map": {
+            ("none", "480p"): 4,
+            ("none", "720p"): 8,
+            ("vendor", "480p"): 4,
+            ("vendor", "720p"): 8,
+        },
+        "reference_media_limit": {
+            "supported_types": ["image", "video"],
+            "max_images": 9,
+            "max_videos": 3,
+            "max_total": 12,
+            "max_video_duration": 15,
+        },
+    },
+    "seedance_2_0_mini": {
+        "name": "Seedance 2.0 Mini",
+        "model": "dreamina-seedance-2-0-mini-260615",
+        "vendor": "BytePlus",
+        "promptLength": 20000,
+        "supported_modes": ["TextToVideo", "ImageToVideo", "ReferenceToVideo"],
+        "supported_frame_modes": ["single", "startend"],
+        "supported_resolutions": ["480p", "720p"],
+        "supported_aspect_ratios": ["16:9", "9:16", "1:1", "4:3", "3:4"],
+        "supported_durations": list(range(4, 16)),
+        "duration_config": {'type': 'continuous', 'min': 4, 'max': 15, 'step': 1, 'default': 5},
+        "supported_resolutions_by_mode": {
+            "ImageToVideo": ["720p"],
+            "TextToVideo": ["480p", "720p"],
+            "ReferenceToVideo": ["480p", "720p"],
+        },
+        "action_id": "genvideo_1_sec_bytedance_seedance2.0mini_{sound}_{resolution}",
+        "action_id_i2v": "genvideo_1_sec_bytedance_custom_seedance2.0mini_{sound}_{frame_mode}_{resolution}",
+        "credit_map": {
+            ("none", "480p"): 3,
+            ("none", "720p"): 5,
+            ("vendor", "480p"): 3,
+            ("vendor", "720p"): 5,
+        },
+        "reference_media_limit": {
+            "supported_types": ["image", "video"],
+            "max_images": 9,
+            "max_videos": 3,
+            "max_total": 12,
+            "max_video_duration": 15,
+        },
+    },
+    "seedance_2_0_pro": {
+        "name": "Seedance 2.0 Pro",
+        "model": "dreamina-seedance-2-0-260128",
+        "vendor": "BytePlus",
+        "promptLength": 20000,
+        "supported_modes": ["TextToVideo", "ImageToVideo", "ReferenceToVideo"],
+        "supported_frame_modes": ["single", "startend"],
+        "supported_resolutions": ["480p", "720p", "1080p", "4K"],
+        "supported_aspect_ratios": ["16:9", "9:16", "1:1", "4:3", "3:4"],
+        "supported_durations": list(range(4, 16)),
+        "duration_config": {'type': 'continuous', 'min': 4, 'max': 15, 'step': 1, 'default': 5},
+        "supported_resolutions_by_mode": {
+            "ImageToVideo": ["1080p"],
+            "TextToVideo": ["480p", "720p", "1080p", "4K"],
+            "ReferenceToVideo": ["480p", "720p", "1080p", "4K"],
+        },
+        "action_id": "genvideo_1_sec_bytedance_seedance2.0std_{sound}_{resolution}",
+        "action_id_i2v": "genvideo_1_sec_bytedance_custom_seedance2.0std_{sound}_{frame_mode}_{resolution}",
+        "credit_map": {
+            ("none", "480p"): 5,
+            ("none", "720p"): 10,
+            ("none", "1080p"): 20,
+            ("none", "4K"): 40,
+            ("vendor", "480p"): 5,
+            ("vendor", "720p"): 10,
+            ("vendor", "1080p"): 20,
+            ("vendor", "4K"): 40,
+        },
+        "reference_media_limit": {
+            "supported_types": ["image", "video"],
+            "max_images": 9,
+            "max_videos": 3,
+            "max_total": 12,
+            "max_video_duration": 15,
+        },
+    },
+    "seedance_2_5": {
+        "name": "Seedance 2.5",
+        "model": "dreamina-seedance-2-5-260628",
+        "vendor": "BytePlus",
+        "promptLength": 20000,
+        "supported_modes": ["TextToVideo", "ImageToVideo", "ReferenceToVideo"],
+        "supported_frame_modes": ["single", "startend"],
+        "supported_resolutions": ["480p", "720p", "1080p"],
+        "supported_aspect_ratios": ["16:9", "9:16", "1:1", "4:3", "3:4"],
+        "supported_durations": list(range(4, 31)),
+        "duration_config": {'type': 'continuous', 'min': 4, 'max': 30, 'step': 1, 'default': 5},
+        "supported_resolutions_by_mode": {
+            "ImageToVideo": ["480p", "720p", "1080p"],
+            "TextToVideo": ["480p", "720p", "1080p"],
+            "ReferenceToVideo": ["480p", "720p", "1080p"],
+        },
+        "action_id": "genvideo_1_sec_bytedance_seedance2.5std_{sound}_{resolution}",
+        "action_id_i2v": "genvideo_1_sec_bytedance_custom_seedance2.5std_{sound}_{frame_mode}_{resolution}",
+        "credit_map": {
+            ("ReferenceToVideo", "none", "480p"): 7,
+            ("ReferenceToVideo", "none", "720p"): 15,
+            ("ReferenceToVideo", "none", "1080p"): 36,
+            ("ReferenceToVideo", "vendor", "480p"): 7,
+            ("ReferenceToVideo", "vendor", "720p"): 15,
+            ("ReferenceToVideo", "vendor", "1080p"): 36,
+            ("none", "480p"): 6,
+            ("none", "720p"): 14,
+            ("none", "1080p"): 30,
+            ("vendor", "480p"): 6,
+            ("vendor", "720p"): 14,
+            ("vendor", "1080p"): 30,
+        },
+        "reference_media_limit": {
+            "supported_types": ["image", "video"],
+            "max_images": 20,
+            "max_videos": 10,
+            "max_total": 20,
+            "max_video_duration": 30,
+        },
+    },
+
+    # ==========================================================================
+    # ALIBABA (Wan & Happy Horse)
+    # ==========================================================================
+    "happy_horse_1_1": {
+        "name": "Happy Horse 1.1",
+        "model": {
+            "TextToVideo": "happyhorse-1.1-t2v",
+            "ImageToVideo": "happyhorse-1.1-i2v",
+            "ReferenceToVideo": "happyhorse-1.1-r2v",
+        },
+        "vendor": "Alibaba",
+        "promptLength": 2500,
+        "supported_modes": ["TextToVideo", "ImageToVideo", "ReferenceToVideo"],
+        "supported_frame_modes": ["single"],
+        "supported_resolutions": ["720p", "1080p"],
+        "supported_aspect_ratios": ["16:9", "9:16", "1:1"],
+        "supported_durations": list(range(3, 16)),
+        "duration_config": {'type': 'continuous', 'min': 3, 'max': 15, 'step': 1, 'default': 5},
+        "supported_resolutions_by_mode": {
+            "ImageToVideo": ["1080p"],
+            "TextToVideo": ["720p", "1080p"],
+            "ReferenceToVideo": ["720p", "1080p"],
+        },
+        "action_id": "genvideo_1_sec_alibaba_happyhorse1.1_{sound}_{resolution}",
+        "action_id_i2v": "genvideo_1_sec_alibaba_custom_happyhorse1.1_{sound}_{frame_mode}_1080p",
+        "credit_map": {
+            ("none", "720p"): 5,
+            ("none", "1080p"): 8,
+            ("vendor", "720p"): 5,
+            ("vendor", "1080p"): 8,
+        },
+        "reference_media_limit": {
+            "supported_types": ["image"],
+            "max_images": 9,
+            "max_media": 9,
+        },
+    },
+    "happy_horse_1_0": {
+        "name": "Happy Horse 1.0",
+        "model": {
+            "TextToVideo": "happyhorse-1.0-t2v",
+            "ImageToVideo": "happyhorse-1.0-i2v",
+            "ReferenceToVideo": "happyhorse-1.0-r2v",
+        },
+        "vendor": "Alibaba",
+        "promptLength": 2500,
+        "supported_modes": ["TextToVideo", "ImageToVideo", "ReferenceToVideo"],
+        "supported_frame_modes": ["single"],
+        "supported_resolutions": ["720p", "1080p"],
+        "supported_aspect_ratios": ["16:9", "9:16", "1:1"],
+        "supported_durations": list(range(3, 16)),
+        "duration_config": {'type': 'continuous', 'min': 3, 'max': 15, 'step': 1, 'default': 5},
+        "supported_resolutions_by_mode": {
+            "ImageToVideo": ["1080p"],
+            "TextToVideo": ["720p", "1080p"],
+            "ReferenceToVideo": ["720p", "1080p"],
+        },
+        "action_id": "genvideo_1_sec_alibaba_happyhorse1.0_{sound}_{resolution}",
+        "action_id_i2v": "genvideo_1_sec_alibaba_custom_happyhorse1.0_{sound}_{frame_mode}_1080p",
+        "credit_map": {
+            ("none", "720p"): 5,
+            ("none", "1080p"): 8,
+            ("vendor", "720p"): 5,
+            ("vendor", "1080p"): 8,
+        },
+        "reference_media_limit": {
+            "supported_types": ["image"],
+            "max_images": 9,
+            "max_media": 9,
+        },
+    },
+    "wan_2_7": {
+        "name": "Wan 2.7",
+        "model": {
+            "TextToVideo": "wan2.7-t2v",
+            "ImageToVideo": "wan2.7-i2v",
+            "ReferenceToVideo": "wan2.7-r2v",
+        },
+        "vendor": "Alibaba",
+        "promptLength": 5000,
+        "supported_modes": ["TextToVideo", "ImageToVideo", "ReferenceToVideo"],
+        "supported_frame_modes": ["single", "startend"],
+        "supported_resolutions": ["720p", "1080p"],
+        "supported_aspect_ratios": ["16:9", "9:16", "1:1"],
+        "supported_durations": list(range(2, 16)),
+        "duration_config": {'type': 'continuous', 'min': 2, 'max': 15, 'step': 1, 'default': 5},
+        "supported_resolutions_by_mode": {
+            "ImageToVideo": ["1080p"],
+            "TextToVideo": ["720p", "1080p"],
+            "ReferenceToVideo": ["720p", "1080p"],
+        },
+        "action_id": "genvideo_1_sec_alibaba_wan2.7_{sound}_{resolution}",
+        "action_id_i2v": "genvideo_1_sec_alibaba_custom_wan2.7_{sound}_{frame_mode}_1080p",
+        "credit_map": {
+            ("none", "720p"): 5,
+            ("none", "1080p"): 8,
+            ("vendor", "720p"): 5,
+            ("vendor", "1080p"): 8,
+        },
+        "reference_media_limit": {
+            "supported_types": ["image", "video"],
+            "max_images": 5,
+            "max_videos": 5,
+            "max_total": 5,
+            "max_video_duration": 30,
+        },
+    },
+    "wan_3_0": {
+        "name": "Wan 3.0",
+        "model": "wan3.0-video",
+        "vendor": "Alibaba",
+        "promptLength": 19000,
+        "supported_modes": ["TextToVideo", "ImageToVideo", "ReferenceToVideo"],
+        "supported_frame_modes": ["single", "startend"],
+        "supported_resolutions": ["480p", "720p", "1080p"],
+        "supported_aspect_ratios": ["16:9", "9:16", "1:1", "4:3", "3:4"],
+        "supported_durations": list(range(2, 31)),
+        "duration_config": {'type': 'continuous', 'min': 2, 'max': 30, 'step': 1, 'default': 5},
+        "supported_resolutions_by_mode": {
+            "ImageToVideo": ["1080p"],
+            "TextToVideo": ["480p", "720p", "1080p"],
+            "ReferenceToVideo": ["480p", "720p", "1080p"],
+        },
+        "action_id": "genvideo_1_sec_alibaba_wan3.0_{sound}_{resolution}",
+        "action_id_i2v": "genvideo_1_sec_alibaba_custom_wan3.0_{sound}_{frame_mode}_1080p",
+        "credit_map": {
+            ("ReferenceToVideo", "none", "480p"): 3,
+            ("ReferenceToVideo", "none", "720p"): 6,
+            ("ReferenceToVideo", "none", "1080p"): 12,
+            ("ReferenceToVideo", "vendor", "480p"): 3,
+            ("ReferenceToVideo", "vendor", "720p"): 6,
+            ("ReferenceToVideo", "vendor", "1080p"): 12,
+            ("none", "480p"): 3,
+            ("none", "720p"): 5,
+            ("none", "1080p"): 10,
+            ("vendor", "480p"): 3,
+            ("vendor", "720p"): 5,
+            ("vendor", "1080p"): 10,
+        },
+        "reference_media_limit": {
+            "supported_types": ["image", "video"],
+            "max_images": 10,
+            "max_videos": 5,
+            "max_total": 15,
+            "max_video_duration": 15,
+        },
+    },
+
+    # ==========================================================================
+    # GOOGLE (Veo & Gemini Omni)
+    # ==========================================================================
+    "veo_3_1": {
+        "name": "Veo 3.1",
+        "model": "veo-3.1-generate-preview",
+        "vendor": "Google",
+        "promptLength": 4000,
+        "supported_modes": ["TextToVideo", "ImageToVideo"],
+        "supported_frame_modes": ["single", "startend"],
+        "supported_resolutions": ["720p", "1080p", "4k"],
+        "supported_aspect_ratios": ["16:9", "9:16"],
+        "supported_durations": [4, 6, 8],
+        "duration_config": {'type': 'discrete', 'options': [4, 6, 8], 'default': 4},
+        "action_id": "genvideo_1_sec_google_veo3.1std_{sound}_{resolution}",
+        "action_id_i2v": "genvideo_1_sec_google_custom_veo3.1std_{sound}_{frame_mode}",
+        "credit_map": {
+            ("TextToVideo", "none", "720p"): 10,
+            ("TextToVideo", "none", "1080p"): 10,
+            ("TextToVideo", "none", "4k"): 20,
+            ("TextToVideo", "vendor", "720p"): 18,
+            ("TextToVideo", "vendor", "1080p"): 18,
+            ("TextToVideo", "vendor", "4k"): 30,
+            ("ImageToVideo", "none", "single", "720p"): 10,
+            ("ImageToVideo", "none", "single", "1080p"): 10,
+            ("ImageToVideo", "none", "single", "4k"): 10,
+            ("ImageToVideo", "none", "startend", "720p"): 10,
+            ("ImageToVideo", "none", "startend", "1080p"): 10,
+            ("ImageToVideo", "none", "startend", "4k"): 10,
+            ("ImageToVideo", "vendor", "single", "720p"): 18,
+            ("ImageToVideo", "vendor", "single", "1080p"): 18,
+            ("ImageToVideo", "vendor", "single", "4k"): 18,
+            ("ImageToVideo", "vendor", "startend", "720p"): 18,
+            ("ImageToVideo", "vendor", "startend", "1080p"): 18,
+            ("ImageToVideo", "vendor", "startend", "4k"): 18,
+        },
+    },
+    "veo_3_1_fast": {
+        "name": "Veo 3.1 Fast",
+        "model": "veo-3.1-fast-generate-preview",
+        "vendor": "Google",
+        "promptLength": 4000,
+        "supported_modes": ["TextToVideo", "ImageToVideo"],
+        "supported_frame_modes": ["single", "startend"],
+        "supported_resolutions": ["720p", "1080p", "4k"],
+        "supported_aspect_ratios": ["16:9", "9:16"],
+        "supported_durations": [4, 6, 8],
+        "duration_config": {'type': 'discrete', 'options': [4, 6, 8], 'default': 4},
+        "action_id": "genvideo_1_sec_google_veo3.1fast_{sound}_{resolution}",
+        "action_id_i2v": "genvideo_1_sec_google_custom_veo3.1fast_{sound}_{frame_mode}",
+        "credit_map": {
+            ("TextToVideo", "none", "720p"): 5,
+            ("TextToVideo", "none", "1080p"): 7,
+            ("TextToVideo", "none", "4k"): 14,
+            ("TextToVideo", "vendor", "720p"): 7,
+            ("TextToVideo", "vendor", "1080p"): 9,
+            ("TextToVideo", "vendor", "4k"): 16,
+            ("ImageToVideo", "none", "single", "720p"): 5,
+            ("ImageToVideo", "none", "single", "1080p"): 5,
+            ("ImageToVideo", "none", "single", "4k"): 5,
+            ("ImageToVideo", "none", "startend", "720p"): 5,
+            ("ImageToVideo", "none", "startend", "1080p"): 5,
+            ("ImageToVideo", "none", "startend", "4k"): 5,
+            ("ImageToVideo", "vendor", "single", "720p"): 8,
+            ("ImageToVideo", "vendor", "single", "1080p"): 8,
+            ("ImageToVideo", "vendor", "single", "4k"): 8,
+            ("ImageToVideo", "vendor", "startend", "720p"): 8,
+            ("ImageToVideo", "vendor", "startend", "1080p"): 8,
+            ("ImageToVideo", "vendor", "startend", "4k"): 8,
+        },
+    },
     "veo_3_1_lite": {
         "name": "Veo 3.1 Lite",
         "model": "veo-3.1-lite-generate-001",
         "vendor": "Google",
+        "promptLength": 4000,
         "supported_modes": ["TextToVideo", "ImageToVideo"],
         "supported_frame_modes": ["single", "startend"],
-        "supported_resolutions": ["1080p"],
+        "supported_resolutions": ["720p", "1080p"],
         "supported_aspect_ratios": ["16:9", "9:16"],
         "supported_durations": [4, 6, 8],
-        "supported_resolutions_by_mode": {
-            "ImageToVideo": ["1080p"],
-            "TextToVideo": ["720p", "1080p"],
-        },
-        "supported_durations_by_mode": {
-            "ImageToVideo": [4, 6, 8],
-            "TextToVideo": [4, 8],
-        },
+        "duration_config": {'type': 'discrete', 'options': [4, 6, 8], 'default': 4},
         "action_id": "genvideo_1_sec_google_veo3.1lite_{sound}_{resolution}",
         "action_id_i2v": "genvideo_1_sec_google_custom_veo3.1lite_{sound}_{frame_mode}_{resolution}",
         "credit_map": {
-            ("ImageToVideo", "none", "720p"): 3,
-            ("ImageToVideo", "none", "1080p"): 5,
-            ("ImageToVideo", "vendor", "720p"): 3,
-            ("ImageToVideo", "vendor", "1080p"): 5,
-            ("TextToVideo", "none", "720p"): 2,
-            ("TextToVideo", "none", "1080p"): 3,
-            ("TextToVideo", "vendor", "720p"): 3,
-            ("TextToVideo", "vendor", "1080p"): 5,
             ("none", "720p"): 2,
             ("none", "1080p"): 3,
             ("vendor", "720p"): 3,
             ("vendor", "1080p"): 5,
         },
-        "credit": 3,
-        "mode": "std",
-    }
+    },
+    "gemini_omni_flash": {
+        "name": "Gemini Omni 1.1 Flash",
+        "model": "gemini-omni-1.1-flash-preview",
+        "vendor": "Google",
+        "promptLength": 3500,
+        "supported_modes": ["TextToVideo", "ImageToVideo", "ReferenceToVideo"],
+        "supported_frame_modes": ["single", "startend"],
+        "supported_resolutions": ["360p", "720p", "1080p", "4k"],
+        "supported_aspect_ratios": ["16:9", "9:16"],
+        "supported_durations": list(range(3, 11)),
+        "duration_config": {'type': 'continuous', 'min': 3, 'max': 10, 'step': 1, 'default': 5},
+        "action_id": "genvideo_1_sec_google_geminiomni1.1flash_{sound}_{resolution}",
+        "action_id_i2v": "genvideo_1_sec_google_custom_geminiomni1.1flash_{sound}_{frame_mode}_{resolution}",
+        "credit_map": {
+            ("TextToVideo", "none", "360p"): 2,
+            ("TextToVideo", "none", "720p"): 5,
+            ("TextToVideo", "none", "1080p"): 8,
+            ("TextToVideo", "none", "4k"): 15,
+            ("TextToVideo", "vendor", "360p"): 2,
+            ("TextToVideo", "vendor", "720p"): 5,
+            ("TextToVideo", "vendor", "1080p"): 8,
+            ("TextToVideo", "vendor", "4k"): 15,
+            ("ImageToVideo", "none", "360p"): 2,
+            ("ImageToVideo", "none", "720p"): 5,
+            ("ImageToVideo", "none", "1080p"): 8,
+            ("ImageToVideo", "none", "4k"): 15,
+            ("ImageToVideo", "vendor", "360p"): 2,
+            ("ImageToVideo", "vendor", "720p"): 5,
+            ("ImageToVideo", "vendor", "1080p"): 8,
+            ("ImageToVideo", "vendor", "4k"): 15,
+            ("ReferenceToVideo", "none", "360p"): 2,
+            ("ReferenceToVideo", "none", "720p"): 5,
+            ("ReferenceToVideo", "none", "1080p"): 8,
+            ("ReferenceToVideo", "none", "4k"): 15,
+            ("ReferenceToVideo", "vendor", "360p"): 2,
+            ("ReferenceToVideo", "vendor", "720p"): 5,
+            ("ReferenceToVideo", "vendor", "1080p"): 8,
+            ("ReferenceToVideo", "vendor", "4k"): 15,
+        },
+        "reference_media_limit": {
+            "supported_types": ["image"],
+            "max_images": 5,
+            "max_media": 5,
+        },
+    },
+
+    # ==========================================================================
+    # KLING (Kuaishou)
+    # ==========================================================================
+        "kling_4_0": {
+        "name": "Kling 4.0",
+        "model": "kling-4.0",
+        "vendor": "Kling",
+        "mode": "pro",
+        "promptLength": 11000,
+        "supported_modes": ["TextToVideo", "ImageToVideo"],
+        "supported_frame_modes": ["single", "startend"],
+        "supported_resolutions": ["720p", "1080p"],
+        "supported_aspect_ratios": ["16:9", "9:16", "1:1", "4:3", "3:4"],
+        "supported_durations": list(range(3, 31)),
+        "duration_config": {'type': 'continuous', 'min': 3, 'max': 30, 'step': 1, 'default': 5},
+        "supported_resolutions_by_mode": {
+            "ImageToVideo": ["720p", "1080p"],
+            "TextToVideo": ["720p", "1080p"],
+        },
+        "action_id": "genvideo_1_sec_kling_4.0std_{sound}_{resolution}",
+        "action_id_i2v": "genvideo_1_sec_kling_custom_4.0std_{sound}_{frame_mode}_{resolution}",
+        "credit_map": {
+            ("TextToVideo", "none", "720p"): 9,
+            ("TextToVideo", "enable", "720p"): 9,
+            ("TextToVideo", "vendor", "720p"): 9,
+            ("TextToVideo", "none", "1080p"): 14,
+            ("TextToVideo", "enable", "1080p"): 14,
+            ("TextToVideo", "vendor", "1080p"): 14,
+            ("ImageToVideo", "none", "single", "720p"): 9,
+            ("ImageToVideo", "enable", "single", "720p"): 9,
+            ("ImageToVideo", "vendor", "single", "720p"): 9,
+            ("ImageToVideo", "none", "startend", "720p"): 9,
+            ("ImageToVideo", "enable", "startend", "720p"): 9,
+            ("ImageToVideo", "vendor", "startend", "720p"): 9,
+            ("ImageToVideo", "none", "single", "1080p"): 14,
+            ("ImageToVideo", "enable", "single", "1080p"): 14,
+            ("ImageToVideo", "vendor", "single", "1080p"): 14,
+            ("ImageToVideo", "none", "startend", "1080p"): 14,
+            ("ImageToVideo", "enable", "startend", "1080p"): 14,
+            ("ImageToVideo", "vendor", "startend", "1080p"): 14,
+            ("none", "720p"): 9,
+            ("vendor", "720p"): 9,
+            ("enable", "720p"): 9,
+            ("none", "1080p"): 14,
+            ("vendor", "1080p"): 14,
+            ("enable", "1080p"): 14,
+        },
+    },
+"kling_3_0": {
+        "name": "Kling 3.0",
+        "model": "kling-v3",
+        "vendor": "Kling",
+        "promptLength": 2500,
+        "supported_modes": ["TextToVideo", "ImageToVideo"],
+        "supported_frame_modes": ["single", "startend"],
+        "supported_resolutions": ["720p", "1080p", "4k"],
+        "supported_aspect_ratios": ["16:9", "9:16", "1:1", "4:3", "3:4"],
+        "supported_durations": list(range(3, 16)),
+        "duration_config": {'type': 'continuous', 'min': 3, 'max': 15, 'step': 1, 'default': 5},
+        "supported_resolutions_by_mode": {
+            "ImageToVideo": ["720p", "1080p"],
+            "TextToVideo": ["720p", "1080p", "4k"],
+        },
+        "action_id": "genvideo_1_sec_kling_3.0pro_{sound}_1080p",
+        "action_id_overrides": {
+            "720p": "genvideo_1_sec_kling_3.0std_{sound}_720p",
+            "1080p": "genvideo_1_sec_kling_3.0pro_{sound}_1080p",
+            "4k": "genvideo_1_sec_kling_3.04k_{sound}_4k",
+        },
+        "action_id_i2v": "genvideo_1_sec_kling_custom_3.0pro_{sound}_{frame_mode}_1080p",
+        "action_id_i2v_overrides": {
+            "720p": "genvideo_1_sec_kling_custom_3.0std_{sound}_{frame_mode}_720p",
+            "1080p": "genvideo_1_sec_kling_custom_3.0pro_{sound}_{frame_mode}_1080p",
+        },
+        "credit_map": {
+            ("none", "720p"): 4,
+            ("none", "1080p"): 5,
+            ("none", "4k"): 14,
+            ("vendor", "720p"): 6,
+            ("vendor", "1080p"): 8,
+            ("vendor", "4k"): 14,
+        },
+    },
+    "kling_o3": {
+        "name": "Kling O3",
+        "model": "kling-v3-omni",
+        "vendor": "Kling",
+        "promptLength": 2500,
+        "supported_modes": ["TextToVideo", "ImageToVideo", "ReferenceToVideo"],
+        "supported_frame_modes": ["single", "startend"],
+        "supported_resolutions": ["720p", "1080p", "4k"],
+        "supported_aspect_ratios": ["16:9", "9:16", "1:1", "4:3", "3:4"],
+        "supported_durations": list(range(3, 16)),
+        "duration_config": {'type': 'continuous', 'min': 3, 'max': 15, 'step': 1, 'default': 5},
+        "supported_resolutions_by_mode": {
+            "ImageToVideo": ["720p", "1080p"],
+            "TextToVideo": ["720p", "1080p", "4k"],
+            "ReferenceToVideo": ["720p", "1080p", "4k"],
+        },
+        "action_id": "genvideo_1_sec_kling_o3pro_{sound}_1080p",
+        "action_id_overrides": {
+            "720p": "genvideo_1_sec_kling_o3std_{sound}_720p",
+            "1080p": "genvideo_1_sec_kling_o3pro_{sound}_1080p",
+            "4k": "genvideo_1_sec_kling_o34k_{sound}_4k",
+        },
+        "action_id_i2v": "genvideo_1_sec_kling_custom_o3pro_{sound}_{frame_mode}_1080p",
+        "action_id_i2v_overrides": {
+            "720p": "genvideo_1_sec_kling_custom_o3std_{sound}_{frame_mode}_720p",
+            "1080p": "genvideo_1_sec_kling_custom_o3pro_{sound}_{frame_mode}_1080p",
+        },
+        "credit_map": {
+            ("none", "720p"): 4,
+            ("none", "1080p"): 5,
+            ("none", "4k"): 14,
+            ("vendor", "720p"): 5,
+            ("vendor", "1080p"): 6,
+            ("vendor", "4k"): 14,
+        },
+        "reference_media_limit": {
+            "supported_types": ["image"],
+            "max_images": 7,
+            "max_media": 7,
+        },
+    },
+    "kling_2_6": {
+        "name": "Kling 2.6",
+        "model": "kling-v2-6",
+        "vendor": "Kling",
+        "promptLength": 2500,
+        "supported_modes": ["TextToVideo", "ImageToVideo"],
+        "supported_frame_modes": ["single", "startend"],
+        "supported_resolutions": ["1080p"],
+        "supported_aspect_ratios": ["16:9", "9:16", "1:1", "4:3", "3:4"],
+        "supported_durations": [5, 10],
+        "duration_config": {'type': 'discrete', 'options': [5, 10], 'default': 5},
+        "action_id": "genvideo_1_sec_kling_2.6pro_{sound}_1080p",
+        "action_id_i2v": "genvideo_1_sec_kling_custom_2.6pro_{sound}_{frame_mode}",
+        "credit_map": {
+            ("ImageToVideo", "none", "1080p"): 5,
+            ("ImageToVideo", "vendor", "1080p"): 8,
+            ("TextToVideo", "none", "1080p"): 4,
+            ("TextToVideo", "vendor", "1080p"): 8,
+        },
+    },
+    "kling_2_5_pro": {
+        "name": "Kling 2.5 Pro",
+        "model": "kling-v2-5-turbo",
+        "vendor": "Kling",
+        "promptLength": 2500,
+        "supported_modes": ["TextToVideo", "ImageToVideo"],
+        "supported_frame_modes": ["single", "startend"],
+        "supported_resolutions": ["1080p"],
+        "supported_aspect_ratios": ["16:9", "9:16", "1:1", "4:3", "3:4"],
+        "supported_durations": [5, 10],
+        "duration_config": {'type': 'discrete', 'options': [5, 10], 'default': 5},
+        "action_id": "genvideo_1_sec_kling_2.5pro_{sound}_1080p",
+        "action_id_i2v": "genvideo_1_sec_kling_custom_2.5pro_{sound}_{frame_mode}",
+        "credit_map": {
+            ("ImageToVideo", "none", "1080p"): 5,
+            ("ImageToVideo", "vendor", "1080p"): 5,
+            ("TextToVideo", "none", "1080p"): 4,
+            ("TextToVideo", "vendor", "1080p"): 4,
+        },
+    },
+    "kling_2_5_std": {
+        "name": "Kling 2.5 Standard",
+        "model": "kling-v2-5-turbo",
+        "vendor": "Kling",
+        "promptLength": 2500,
+        "supported_modes": ["TextToVideo", "ImageToVideo"],
+        "supported_frame_modes": ["single"],
+        "supported_resolutions": ["720p"],
+        "supported_aspect_ratios": ["16:9", "9:16", "1:1", "4:3", "3:4"],
+        "supported_durations": [5, 10],
+        "duration_config": {'type': 'discrete', 'options': [5, 10], 'default': 5},
+        "action_id": "genvideo_1_sec_kling_2.5std_{sound}_720p",
+        "action_id_i2v": "genvideo_1_sec_kling_custom_2.5std_{sound}_single",
+        "credit_map": {
+            ("ImageToVideo", "none", "720p"): 3,
+            ("ImageToVideo", "vendor", "720p"): 3,
+            ("TextToVideo", "none", "720p"): 2,
+            ("TextToVideo", "vendor", "720p"): 2,
+        },
+    },
+    "kling_o1_pro": {
+        "name": "Kling O1 Pro",
+        "model": "kling-video-o1",
+        "vendor": "Kling",
+        "promptLength": 2500,
+        "supported_modes": ["ImageToVideo"],
+        "supported_frame_modes": ["single", "startend"],
+        "supported_resolutions": ["1080p"],
+        "supported_aspect_ratios": ["16:9", "9:16", "1:1", "4:3", "3:4"],
+        "supported_durations": [5, 10],
+        "duration_config": {'type': 'discrete', 'options': [5, 10], 'default': 5},
+        "action_id_i2v": "genvideo_1_sec_kling_custom_o1pro_{sound}_{frame_mode}",
+        "credit_map": {
+            ("none", "1080p"): 6,
+            ("vendor", "1080p"): 6,
+        },
+    },
+    "kling_o1_std": {
+        "name": "Kling O1 Standard",
+        "model": "kling-video-o1",
+        "vendor": "Kling",
+        "promptLength": 2500,
+        "supported_modes": ["ImageToVideo"],
+        "supported_frame_modes": ["single", "startend"],
+        "supported_resolutions": ["720p"],
+        "supported_aspect_ratios": ["16:9", "9:16", "1:1", "4:3", "3:4"],
+        "supported_durations": [5, 10],
+        "duration_config": {'type': 'discrete', 'options': [5, 10], 'default': 5},
+        "action_id_i2v": "genvideo_1_sec_kling_custom_o1std_{sound}_{frame_mode}",
+        "credit_map": {
+            ("none", "720p"): 4,
+            ("vendor", "720p"): 4,
+        },
+    },
+
+    # ==========================================================================
+    # VIDU (ShengShu)
+    # ==========================================================================
+        "vidu_q4": {
+        "name": "Vidu Q4",
+        "model": "viduq4",
+        "vendor": "Vidu",
+        "promptLength": 5000,
+        "supported_modes": ["ImageToVideo"],
+        "supported_frame_modes": ["single"],
+        "supported_resolutions": ["1080p"],
+        "supported_aspect_ratios": ["16:9", "9:16", "1:1", "4:3", "3:4"],
+        "supported_durations": list(range(3, 17)),
+        "duration_config": {'type': 'continuous', 'min': 3, 'max': 16, 'step': 1, 'default': 5},
+        "action_id": "genvideo_1_sec_vidu_custom_q4_{sound}_single_1080p",
+        "action_id_i2v": "genvideo_1_sec_vidu_custom_q4_{sound}_single_1080p",
+        "credit_map": {
+            ("none", "1080p"): 6,
+            ("vendor", "1080p"): 6,
+            ("enable", "1080p"): 6,
+        },
+    },
+"vidu_q3_pro": {
+        "name": "Vidu Q3 Pro",
+        "model": "viduq3-pro",
+        "vendor": "Vidu",
+        "promptLength": 2000,
+        "supported_modes": ["TextToVideo", "ImageToVideo"],
+        "supported_frame_modes": ["single", "startend"],
+        "supported_resolutions": ["540p", "720p", "1080p"],
+        "supported_aspect_ratios": ["16:9", "9:16", "1:1", "4:3", "3:4"],
+        "supported_durations": list(range(1, 17)),
+        "duration_config": {'type': 'continuous', 'min': 1, 'max': 16, 'step': 1, 'default': 5},
+        "supported_resolutions_by_mode": {
+            "ImageToVideo": ["1080p"],
+            "TextToVideo": ["540p", "720p", "1080p"],
+        },
+        "action_id": "genvideo_1_sec_vidu_q3pro_{sound}_{resolution}",
+        "action_id_i2v": "genvideo_1_sec_vidu_custom_q3pro_{sound}_{frame_mode}_1080p",
+        "credit_map": {
+            ("none", "540p"): 3,
+            ("none", "720p"): 5,
+            ("none", "1080p"): 6,
+            ("vendor", "540p"): 3,
+            ("vendor", "720p"): 5,
+            ("vendor", "1080p"): 6,
+        },
+    },
+    "vidu_q3_turbo": {
+        "name": "Vidu Q3 Turbo",
+        "model": "viduq3-turbo",
+        "vendor": "Vidu",
+        "promptLength": 2000,
+        "supported_modes": ["TextToVideo", "ImageToVideo", "ReferenceToVideo"],
+        "supported_frame_modes": ["single", "startend"],
+        "supported_resolutions": ["540p", "720p", "1080p"],
+        "supported_aspect_ratios": ["16:9", "9:16", "1:1", "4:3", "3:4"],
+        "supported_durations": list(range(1, 17)),
+        "duration_config": {'type': 'continuous', 'min': 1, 'max': 16, 'step': 1, 'default': 5},
+        "supported_resolutions_by_mode": {
+            "ImageToVideo": ["720p"],
+            "TextToVideo": ["540p", "720p", "1080p"],
+            "ReferenceToVideo": ["540p", "720p", "1080p"],
+        },
+        "action_id": "genvideo_1_sec_vidu_q3turbo_{sound}_{resolution}",
+        "action_id_i2v": "genvideo_1_sec_vidu_custom_q3turbo_{sound}_{frame_mode}_720p",
+        "credit_map": {
+            ("none", "540p"): 2,
+            ("none", "720p"): 3,
+            ("none", "1080p"): 4,
+            ("vendor", "540p"): 2,
+            ("vendor", "720p"): 3,
+            ("vendor", "1080p"): 4,
+        },
+        "reference_media_limit": {
+            "supported_types": ["image"],
+            "max_images": 7,
+            "max_media": 7,
+        },
+    },
+    "vidu_q2_pro": {
+        "name": "Vidu Q2 Pro",
+        "model": {
+            "TextToVideo": "viduq2",
+            "ImageToVideo": "viduq2-pro",
+        },
+        "vendor": "Vidu",
+        "promptLength": 2000,
+        "supported_modes": ["TextToVideo", "ImageToVideo"],
+        "supported_frame_modes": ["single", "startend"],
+        "supported_resolutions": ["540p", "720p", "1080p"],
+        "supported_aspect_ratios": ["16:9", "9:16", "1:1", "4:3", "3:4"],
+        "supported_durations": list(range(1, 11)),
+        "duration_config": {'type': 'continuous', 'min': 1, 'max': 10, 'step': 1, 'default': 5},
+        "supported_resolutions_by_mode": {
+            "ImageToVideo": ["1080p"],
+            "TextToVideo": ["540p", "720p", "1080p"],
+        },
+        "action_id": "genvideo_1_sec_vidu_q2_{sound}_{resolution}",
+        "action_id_i2v": "genvideo_1_sec_vidu_custom_q2pro_{sound}_{frame_mode}",
+        "credit_map": {
+            ("ImageToVideo", "none", "1080p"): 5,
+            ("ImageToVideo", "vendor", "1080p"): 5,
+            ("TextToVideo", "none", "540p"): 1,
+            ("TextToVideo", "none", "720p"): 2,
+            ("TextToVideo", "none", "1080p"): 3,
+            ("TextToVideo", "vendor", "540p"): 1,
+            ("TextToVideo", "vendor", "720p"): 2,
+            ("TextToVideo", "vendor", "1080p"): 3,
+        },
+    },
+    "vidu_q2_turbo": {
+        "name": "Vidu Q2 Turbo",
+        "model": {
+            "TextToVideo": "viduq2",
+            "ImageToVideo": "viduq2-turbo",
+        },
+        "vendor": "Vidu",
+        "promptLength": 2000,
+        "supported_modes": ["TextToVideo", "ImageToVideo"],
+        "supported_frame_modes": ["single", "startend"],
+        "supported_resolutions": ["540p", "720p"],
+        "supported_aspect_ratios": ["16:9", "9:16", "1:1", "4:3", "3:4"],
+        "supported_durations": list(range(1, 11)),
+        "duration_config": {'type': 'continuous', 'min': 1, 'max': 10, 'step': 1, 'default': 5},
+        "supported_resolutions_by_mode": {
+            "ImageToVideo": ["540p", "720p"],
+            "TextToVideo": ["540p", "720p"],
+        },
+        "action_id": "genvideo_1_sec_vidu_q2_{sound}_{resolution}",
+        "action_id_i2v": "genvideo_1_sec_vidu_custom_q2turbo_{sound}_{frame_mode}",
+        "credit_map": {
+            ("ImageToVideo", "none", "540p"): 3,
+            ("ImageToVideo", "none", "720p"): 3,
+            ("ImageToVideo", "vendor", "540p"): 3,
+            ("ImageToVideo", "vendor", "720p"): 3,
+            ("TextToVideo", "none", "540p"): 1,
+            ("TextToVideo", "none", "720p"): 2,
+            ("TextToVideo", "vendor", "540p"): 1,
+            ("TextToVideo", "vendor", "720p"): 2,
+        },
+    },
+    "vidu_q2": {
+        "name": "Vidu Q2",
+        "model": {
+            "TextToVideo": "viduq2",
+            "ImageToVideo": "viduq2-turbo",
+        },
+        "vendor": "Vidu",
+        "promptLength": 2000,
+        "supported_modes": ["TextToVideo", "ImageToVideo"],
+        "supported_frame_modes": ["single", "startend"],
+        "supported_resolutions": ["540p", "720p", "1080p"],
+        "supported_aspect_ratios": ["16:9", "9:16", "1:1", "4:3", "3:4"],
+        "supported_durations": list(range(1, 11)),
+        "duration_config": {'type': 'continuous', 'min': 1, 'max': 10, 'step': 1, 'default': 5},
+        "action_id": "genvideo_1_sec_vidu_q2_{sound}_{resolution}",
+        "action_id_i2v": "genvideo_1_sec_vidu_custom_q2turbo_{sound}_{frame_mode}",
+        "action_id_i2v_overrides": {
+            "1080p": "genvideo_1_sec_vidu_custom_q2pro_{sound}_{frame_mode}",
+            "720p": "genvideo_1_sec_vidu_custom_q2turbo_{sound}_{frame_mode}",
+            "540p": "genvideo_1_sec_vidu_custom_q2turbo_{sound}_{frame_mode}",
+        },
+        "credit_map": {
+            ("ImageToVideo", "none", "540p"): 3,
+            ("ImageToVideo", "none", "720p"): 3,
+            ("ImageToVideo", "none", "1080p"): 5,
+            ("ImageToVideo", "vendor", "540p"): 3,
+            ("ImageToVideo", "vendor", "720p"): 3,
+            ("ImageToVideo", "vendor", "1080p"): 5,
+            ("TextToVideo", "none", "540p"): 1,
+            ("TextToVideo", "none", "720p"): 2,
+            ("TextToVideo", "none", "1080p"): 3,
+            ("TextToVideo", "vendor", "540p"): 1,
+            ("TextToVideo", "vendor", "720p"): 2,
+            ("TextToVideo", "vendor", "1080p"): 3,
+        },
+    },
+
+    # ==========================================================================
+    # PIXVERSE
+    # ==========================================================================
+    "pixverse_v6": {
+        "name": "PixVerse V6",
+        "model": "v6",
+        "vendor": "Pixverse",
+        "promptLength": 4900,
+        "supported_modes": ["TextToVideo", "ImageToVideo", "ReferenceToVideo"],
+        "supported_frame_modes": ["single", "startend"],
+        "supported_resolutions": ["540p", "720p", "1080p"],
+        "supported_aspect_ratios": ["16:9", "9:16", "1:1", "4:3", "3:4"],
+        "supported_durations": list(range(1, 16)),
+        "duration_config": {'type': 'continuous', 'min': 1, 'max': 15, 'step': 1, 'default': 5},
+        "supported_resolutions_by_mode": {
+            "ImageToVideo": ["720p", "1080p"],
+            "TextToVideo": ["540p", "720p", "1080p"],
+            "ReferenceToVideo": ["540p", "720p", "1080p"],
+        },
+        "action_id": "genvideo_1_sec_motivai_pixverse6_{sound}_{resolution}",
+        "action_id_i2v": "genvideo_1_sec_motivai_custom_pixverse6_{sound}_{frame_mode}_{resolution}",
+        "credit_map": {
+            ("TextToVideo", "none", "540p"): 1,
+            ("TextToVideo", "none", "720p"): 2,
+            ("TextToVideo", "none", "1080p"): 4,
+            ("TextToVideo", "vendor", "540p"): 2,
+            ("TextToVideo", "vendor", "720p"): 3,
+            ("TextToVideo", "vendor", "1080p"): 6,
+            ("ReferenceToVideo", "none", "540p"): 1,
+            ("ReferenceToVideo", "none", "720p"): 2,
+            ("ReferenceToVideo", "none", "1080p"): 4,
+            ("ReferenceToVideo", "vendor", "540p"): 2,
+            ("ReferenceToVideo", "vendor", "720p"): 3,
+            ("ReferenceToVideo", "vendor", "1080p"): 6,
+            ("ImageToVideo", "none", "single", "720p"): 2,
+            ("ImageToVideo", "none", "startend", "720p"): 3,
+            ("ImageToVideo", "none", "single", "1080p"): 4,
+            ("ImageToVideo", "none", "startend", "1080p"): 6,
+            ("ImageToVideo", "vendor", "single", "720p"): 2,
+            ("ImageToVideo", "vendor", "startend", "720p"): 3,
+            ("ImageToVideo", "vendor", "single", "1080p"): 4,
+            ("ImageToVideo", "vendor", "startend", "1080p"): 6,
+        },
+        "reference_media_limit": {
+            "supported_types": ["image"],
+            "max_images": 7,
+            "max_media": 7,
+        },
+    },
+
+    # ==========================================================================
+    # OPENAI (Sora)
+    # ==========================================================================
+    "sora_2_pro": {
+        "name": "Sora 2 Pro",
+        "model": "sora-2-pro",
+        "vendor": "OpenAI",
+        "promptLength": 2500,
+        "supported_modes": ["TextToVideo", "ImageToVideo"],
+        "supported_frame_modes": ["single"],
+        "supported_resolutions": ["720p", "1024p", "1080p"],
+        "supported_aspect_ratios": ["16:9", "9:16"],
+        "supported_durations": [4, 8, 12],
+        "duration_config": {'type': 'discrete', 'options': [4, 8, 12], 'default': 4},
+        "supported_resolutions_by_mode": {
+            "ImageToVideo": ["720p", "1080p"],
+            "TextToVideo": ["720p", "1024p", "1080p"],
+        },
+        "action_id": "genvideo_1_sec_openai_sora2pro_{sound}_{resolution}",
+        "action_id_i2v": "genvideo_1_sec_openai_custom_sora2pro_{sound}_single",
+        "credit_map": {
+            ("TextToVideo", "none", "720p"): 16,
+            ("TextToVideo", "none", "1024p"): 22,
+            ("TextToVideo", "none", "1080p"): 28,
+            ("TextToVideo", "vendor", "720p"): 16,
+            ("TextToVideo", "vendor", "1024p"): 22,
+            ("TextToVideo", "vendor", "1080p"): 28,
+            ("ImageToVideo", "none", "single", "720p"): 18,
+            ("ImageToVideo", "none", "single", "1080p"): 18,
+            ("ImageToVideo", "vendor", "single", "720p"): 18,
+            ("ImageToVideo", "vendor", "single", "1080p"): 18,
+        },
+    },
+    "sora_2_std": {
+        "name": "Sora 2 Standard",
+        "model": "sora-2",
+        "vendor": "OpenAI",
+        "promptLength": 2500,
+        "supported_modes": ["TextToVideo", "ImageToVideo"],
+        "supported_frame_modes": ["single"],
+        "supported_resolutions": ["720p"],
+        "supported_aspect_ratios": ["16:9", "9:16"],
+        "supported_durations": [4, 8, 12],
+        "duration_config": {'type': 'discrete', 'options': [4, 8, 12], 'default': 4},
+        "action_id": "genvideo_1_sec_openai_sora2_{sound}_720p",
+        "action_id_i2v": "genvideo_1_sec_openai_custom_sora2std_{sound}_single",
+        "credit_map": {
+            ("none", "720p"): 6,
+            ("vendor", "720p"): 6,
+        },
+    },
+
+    # ==========================================================================
+    # RUNWAY
+    # ==========================================================================
+    "runway_gen4_turbo": {
+        "name": "Runway Gen4",
+        "model": "gen4_turbo",
+        "vendor": "Runway",
+        "promptLength": 2500,
+        "supported_modes": ["ImageToVideo"],
+        "supported_frame_modes": ["single"],
+        "supported_resolutions": ["720p"],
+        "supported_aspect_ratios": ["16:9", "9:16"],
+        "supported_durations": [5, 10],
+        "duration_config": {'type': 'discrete', 'options': [5, 10], 'default': 5},
+        "action_id_i2v": "genvideo_1_sec_runway_custom_gen4turbo_{sound}_single",
+        "credit_map": {
+            ("none", "720p"): 3,
+            ("vendor", "720p"): 3,
+        },
+    },
+    # ==========================================================================
+    # HAILUO (MiniMax)
+    # ==========================================================================
+    "minimax_h3": {
+        "name": "MiniMax H3",
+        "model": {
+            "std": "MiniMax-H3",
+            "max": "MiniMax-H3-Max",
+        },
+        "vendor": "Hailuo",
+        "promptLength": 6900,
+        "supported_modes": ["TextToVideo", "ImageToVideo", "ReferenceToVideo"],
+        "supported_frame_modes": ["single", "startend"],
+        "supported_resolutions": ["480p", "768p", "2k"],
+        "supported_aspect_ratios": ["16:9", "9:16", "1:1", "4:3", "3:4"],
+        "supported_durations": list(range(5, 16)),
+        "duration_config": {'type': 'continuous', 'min': 5, 'max': 15, 'step': 1, 'default': 5},
+        "supported_resolutions_by_mode": {
+            "ImageToVideo": ["480p", "768p", "2k"],
+            "TextToVideo": ["480p", "768p", "2k"],
+            "ReferenceToVideo": ["480p", "768p", "2k"],
+        },
+        "action_id": "genvideo_1_sec_minimax_minimaxh3_{sound}_{resolution}",
+        "action_id_overrides": {
+            "480p": "genvideo_1_sec_minimax_minimaxh3max_{sound}_480p",
+        },
+        "action_id_i2v": "genvideo_1_sec_minimax_custom_minimaxh3_{sound}_{frame_mode}_{resolution}",
+        "action_id_i2v_overrides": {
+            "480p": "genvideo_1_sec_minimax_custom_minimaxh3max_{sound}_{frame_mode}_480p",
+        },
+        "credit_map": {
+            ("ReferenceToVideo", "none", "480p"): 6,
+            ("ReferenceToVideo", "vendor", "480p"): 6,
+            ("ReferenceToVideo", "enable", "480p"): 6,
+            ("ReferenceToVideo", "none", "768p"): 9,
+            ("ReferenceToVideo", "vendor", "768p"): 9,
+            ("ReferenceToVideo", "enable", "768p"): 9,
+            ("ReferenceToVideo", "none", "2k"): 15,
+            ("ReferenceToVideo", "vendor", "2k"): 15,
+            ("ReferenceToVideo", "enable", "2k"): 15,
+            ("none", "480p"): 3,
+            ("vendor", "480p"): 3,
+            ("enable", "480p"): 3,
+            ("none", "768p"): 5,
+            ("vendor", "768p"): 5,
+            ("enable", "768p"): 5,
+            ("none", "2k"): 8,
+            ("vendor", "2k"): 8,
+            ("enable", "2k"): 8,
+        },
+        "reference_media_limit": {
+            "supported_types": ["image", "video"],
+            "max_images": 9,
+            "max_videos": 3,
+            "max_total": 12,
+            "max_video_duration": 15,
+        },
+    },
+
+    # ==========================================================================
+    # BLACKFOREST (Flux)
+    # ==========================================================================
+    "flux_3": {
+        "name": "Flux 3",
+        "model": "flux-3-video",
+        "vendor": "Flux",
+        "promptLength": 7000,
+        "supported_modes": ["TextToVideo", "ImageToVideo"],
+        "supported_frame_modes": ["single", "startend"],
+        "supported_resolutions": ["720p", "1080p", "2k", "4k"],
+        "supported_aspect_ratios": ["16:9", "9:16", "1:1", "4:3", "3:4"],
+        "supported_durations": list(range(5, 21)),
+        "duration_config": {'type': 'continuous', 'min': 5, 'max': 20, 'step': 1, 'default': 5},
+        "action_id": "genvideo_1_sec_blackforest_flux3_{sound}_{resolution}",
+        "action_id_i2v": "genvideo_1_sec_blackforest_custom_flux3_{sound}_{frame_mode}_{resolution}",
+        "credit_map": {
+            ("none", "720p"): 9,
+            ("vendor", "720p"): 9,
+            ("enable", "720p"): 9,
+            ("none", "1080p"): 15,
+            ("vendor", "1080p"): 15,
+            ("enable", "1080p"): 15,
+            ("none", "2k"): 20,
+            ("vendor", "2k"): 20,
+            ("enable", "2k"): 20,
+            ("none", "4k"): 35,
+            ("vendor", "4k"): 35,
+            ("enable", "4k"): 35,
+        },
+    },
+
 }
+
 
 # Video Model ID Mapping (Frontend / API ID -> Backend Model ID)
-VIDEO_MODEL_MAPPING = {
-    "VEO_3_1": "veo_3_1_lite",
-    "GROK_VIDEO": "veo_3_1_lite",
-    # Fallback / case-insensitive aliases
-    "veo_3_1_lite": "veo_3_1_lite",
-    "veo_3_1": "veo_3_1_lite",
-    "grok_video": "veo_3_1_lite",
-}
+VIDEO_MODEL_MAPPING = {}
 
-# Direct mapping in VIDEO_MODELS_CONFIG for safety
-VIDEO_MODELS_CONFIG["VEO_3_1"] = VIDEO_MODELS_CONFIG["veo_3_1_lite"]
-VIDEO_MODELS_CONFIG["GROK_VIDEO"] = VIDEO_MODELS_CONFIG["veo_3_1_lite"]
 
 MODELS = {} # Compatibility mapping
 
@@ -248,6 +1501,7 @@ AVAILABLE_MODELS = {
             "id": "NANO_BANANA",
             "name": "Nano Banana",
             "description": "Nano Banana by Google - Supports up to 3 Reference Images",
+            "credit": 1,
             "supports_reference_images": True,
             "max_reference_images": 3,
             "supported_sizes": ["1:1", "16:9", "9:16", "4:3", "3:4"],
@@ -259,7 +1513,8 @@ AVAILABLE_MODELS = {
         {
             "id": "NANO_BANANA_2",
             "name": "Nano Banana 2",
-            "description": "Nano Banana 2 by Google - Supports up to 14 Reference Images",
+            "description": "Nano Banana 2 by Google - Supports up to 5 Reference Images",
+            "credit": 1,
             "supports_reference_images": True,
             "max_reference_images": 5,
             "supported_sizes": ["1:1", "16:9", "9:16", "4:3", "3:4"],
@@ -271,7 +1526,8 @@ AVAILABLE_MODELS = {
         {
             "id": "NANO_BANANA_PRO",
             "name": "Nano Banana Pro",
-            "description": "Nano Banana Pro by Google - Supports up to 14 Reference Images",
+            "description": "Nano Banana Pro by Google - Supports up to 5 Reference Images",
+            "credit": 1,
             "supports_reference_images": True,
             "max_reference_images": 5,
             "supported_sizes": ["1:1", "16:9", "9:16", "4:3", "3:4"],
@@ -283,7 +1539,8 @@ AVAILABLE_MODELS = {
         {
             "id": "GPT_IMAGE_2",
             "name": "GPT-Image-2",
-            "description": "GPT-Image-2 by OpenAI - Supports up to 16 Reference Images",
+            "description": "GPT-Image-2 by OpenAI - Supports up to 5 Reference Images",
+            "credit": 1,
             "supports_reference_images": True,
             "max_reference_images": 5,
             "supported_sizes": ["1:1", "16:9", "9:16", "4:3", "3:4"],
@@ -295,41 +1552,128 @@ AVAILABLE_MODELS = {
     ],
     "video": [
         {
-            "id": "VEO_3_1",
-            "name": "Veo 3.1",
-            "description": "Veo 3.1 - Supports Start/End Frame",
+            "id": "seedance_2_5",
+            "name": "Seedance 2.5",
+            "description": "Seedance 2.5 by BytePlus - MAX: 1080p:11sn, 720p:23sn, 480p:30sn",
+            "credit": 1,
             "supports_start_frame": True,
             "supports_end_frame": True,
-            "supports_reference_images": False,
-            "max_reference_images": 0,
-            "supported_sizes": ["16:9", "9:16"],
-            "supported_durations": [4, 6, 8],
-            "supported_resolutions": ["720p", "1080p"],
-            "default_size": "16:9",
-            "default_resolution": "1080p",
-            "default_duration": 4,
-            "max_prompt_length": 4000
-        },
-        {
-            "id": "GROK_VIDEO",
-            "name": "Grok Video",
-            "description": "Grok Video - Supports Start/End Frame",
-            "supports_start_frame": True,
-            "supports_end_frame": True,
-            "supports_reference_images": False,
-            "max_reference_images": 0,
-            "supported_sizes": ["16:9", "9:16"],
-            "supported_durations": [8],
-            "supported_resolutions": ["720p"],
+            "supports_reference_images": True,
+            "max_reference_images": 5,
+            "supported_modes": ["TextToVideo", "ImageToVideo", "ReferenceToVideo"],
+            "supported_frame_modes": ["single", "startend"],
+            "supported_sizes": ["16:9", "9:16", "1:1"],
+            "supported_durations_by_resolution": {
+                "1080p": list(range(4, 10)),
+                "720p": list(range(4, 23)),
+                "480p": list(range(4, 31)),
+            },
+            "supported_durations": list(range(4, 31)),
+            "supported_resolutions": ["480p", "720p", "1080p"],
+            "supported_resolutions_by_mode": {
+                "ImageToVideo": ["480p", "720p", "1080p"],
+                "TextToVideo": ["480p", "720p", "1080p"],
+                "ReferenceToVideo": ["480p", "720p", "1080p"],
+            },
+            "constraints": [
+                {"if": {"resolution": "1080p"}, "then": {"duration": list(range(4, 10))}},
+                {"if": {"resolution": "720p"}, "then": {"duration": list(range(4, 23))}},
+                {"if": {"resolution": "480p"}, "then": {"duration": list(range(4, 31))}},
+            ],
             "default_size": "16:9",
             "default_resolution": "720p",
-            "default_duration": 8,
+            "default_duration": 5,
+            "duration_config": {'type': 'continuous', 'min': 4, 'max': 30, 'step': 1, 'default': 5},
+            "duration_config_by_resolution": {
+                "1080p": {'type': 'continuous', 'min': 4, 'max': 9, 'step': 1, 'default': 5},
+                "720p": {'type': 'continuous', 'min': 4, 'max': 22, 'step': 1, 'default': 5},
+                "480p": {'type': 'continuous', 'min': 4, 'max': 30, 'step': 1, 'default': 5},
+            },
+            "max_prompt_length": 20000
+        },
+        {
+            "id": "wan_3_0",
+            "name": "Wan 3.0",
+            "description": "Wan 3.0 by Alibaba - Supports TextToVideo, ImageToVideo, ReferenceToVideo",
+            "credit": 1,
+            "supports_start_frame": True,
+            "supports_end_frame": True,
+            "supports_reference_images": True,
+            "max_reference_images": 5,
+            "supported_modes": ["TextToVideo", "ImageToVideo", "ReferenceToVideo"],
+            "supported_frame_modes": ["single", "startend"],
+            "supported_sizes": ["16:9", "9:16", "1:1"],
+            "supported_durations_by_resolution": {
+                "1080p": list(range(2, 28)),
+                "720p": list(range(2, 31)),
+                "480p": list(range(2, 31)),
+            },
+            "supported_durations": list(range(2, 31)),
+            "supported_resolutions": ["480p", "720p", "1080p"],
+            "supported_resolutions_by_mode": {
+                "ImageToVideo": ["1080p"],
+                "TextToVideo": ["480p", "720p", "1080p"],
+                "ReferenceToVideo": ["480p", "720p", "1080p"],
+            },
+            "constraints": [
+                {"if": {"resolution": "1080p"}, "then": {"duration": list(range(2, 28))}},
+                {"if": {"resolution": "720p"}, "then": {"duration": list(range(2, 31))}},
+                {"if": {"resolution": "480p"}, "then": {"duration": list(range(2, 31))}},
+            ],
+            "default_size": "16:9",
+            "default_resolution": "720p",
+            "default_duration": 5,
+            "duration_config": {'type': 'continuous', 'min': 2, 'max': 30, 'step': 1, 'default': 5},
+            "duration_config_by_resolution": {
+                "1080p": {'type': 'continuous', 'min': 2, 'max': 27, 'step': 1, 'default': 5},
+                "720p": {'type': 'continuous', 'min': 2, 'max': 30, 'step': 1, 'default': 5},
+                "480p": {'type': 'continuous', 'min': 2, 'max': 30, 'step': 1, 'default': 5},
+            },
+            "max_prompt_length": 20000
+        },
+        {
+            "id": "gemini_omni_flash",
+            "name": "Gemini Omni 1.1 Flash",
+            "description": "Gemini Omni 1.1 Flash by Google - Supports TextToVideo, ImageToVideo, ReferenceToVideo",
+            "credit": 1,
+            "supports_start_frame": True,
+            "supports_end_frame": True,
+            "supports_reference_images": True,
+            "max_reference_images": 5,
+            "supported_modes": ["TextToVideo", "ImageToVideo", "ReferenceToVideo"],
+            "supported_frame_modes": ["single", "startend"],
+            "supported_sizes": ["16:9", "9:16"],
+            "supported_durations": list(range(3, 11)),
+            "supported_resolutions": ["360p", "720p", "1080p", "4k"],
+            "default_size": "16:9",
+            "default_resolution": "720p",
+            "default_duration": 5,
+            "max_prompt_length": 3500
+        },
+        {
+            "id": "veo_3_1_fast",
+            "name": "Veo 3.1 Fast",
+            "description": "Veo 3.1 Fast by Google - Supports TextToVideo, ImageToVideo",
+            "credit": 1,
+            "supports_start_frame": True,
+            "supports_end_frame": True,
+            "supports_reference_images": False,
+            "max_reference_images": 0,
+            "supported_modes": ["TextToVideo", "ImageToVideo"],
+            "supported_frame_modes": ["single", "startend"],
+            "supported_sizes": ["16:9", "9:16"],
+            "supported_durations": [4, 6, 8],
+            "supported_resolutions": ["720p", "1080p", "4k"],
+            "default_size": "16:9",
+            "default_resolution": "720p",
+            "default_duration": 4,
             "max_prompt_length": 4000
         }
     ],
     "tts": [],
     "music": []
 }
+
 
 def get_available_models(mode=None):
     import copy
@@ -339,6 +1683,8 @@ def get_available_models(mode=None):
         config = VIDEO_MODELS_CONFIG.get(actual_model_id, {})
         if 'supported_modes' in config:
             model['supported_modes'] = config['supported_modes']
+        if 'promptLength' in config:
+            model['max_prompt_length'] = config['promptLength']
         if 'reference_media_limit' in config:
             model['reference_media_limit'] = config['reference_media_limit']
         if 'supported_frame_modes' in config:
@@ -352,100 +1698,86 @@ def get_available_models(mode=None):
             model['supported_resolutions_by_mode'] = by_mode_res
         if by_mode_dur:
             model['supported_durations_by_mode'] = by_mode_dur
+
+        # Pass through duration_config and per-resolution duration constraints
+        if 'duration_config' in config and 'duration_config' not in model:
+            model['duration_config'] = config['duration_config']
+        if 'duration_config_by_resolution' in config and 'duration_config_by_resolution' not in model:
+            model['duration_config_by_resolution'] = config['duration_config_by_resolution']
+        if 'supported_durations_by_resolution' not in model:
+            # Build from duration_config_by_resolution if available
+            dcbr = config.get('duration_config_by_resolution')
+            if dcbr:
+                model['supported_durations_by_resolution'] = {
+                    res: list(range(dc['min'], dc['max'] + 1, dc.get('step', 1)))
+                    for res, dc in dcbr.items() if dc.get('type') == 'continuous'
+                }
     if mode:
         return models.get(mode, [])
     return models
 
 def make_proxy_url(raw_url):
     """
-    Wraps a direct media URL with the local /api/proxy endpoint.
+    Doğrudan ham medya URL'sini döner (proxy sarmalamasını devre dışı bırakır).
     """
     if not raw_url or not isinstance(raw_url, str):
         return raw_url
-    if raw_url.startswith("/api/proxy"):
-        return raw_url
-    import urllib.parse
-    return f"/api/proxy?url={urllib.parse.quote(raw_url, safe='')}"
+    if raw_url.startswith("/api/proxy?url="):
+        import urllib.parse
+        return urllib.parse.unquote(raw_url.split("/api/proxy?url=", 1)[1])
+    return raw_url
 
+
+from bs4 import BeautifulSoup
 
 # ==============================================================================
-# MYEDIT ONLINE ALTYAPI VE KRIPTOGRAFİK YARDIMCILAR (SINGLE FILE)
+# GEÇİCİ E-POSTA (TEMP MAIL) MODÜLÜ ENTEGRASYONU (temp.py)
 # ==============================================================================
+# Temp mail mantığı, domain kuralları ve proxy ayarları 'temp.py' modülünden alınır.
+# Değişiklikler ve yeni sağlayıcı entegrasyonları için sadece 'temp.py' dosyasını düzenleyin.
+try:
+    from temp import (
+        WHITELIST_DOMAINS,
+        POLL_COMPONENTS,
+        generate_random_username,
+        generate_random_name,
+        TEMP_MAIL_PROXY_MODE,
+        TEMP_MAIL_PROXY_CONFIG,
+        apply_temp_mail_proxy,
+        TempMailClient,
+        PoofyMailClient,
+    )
+except ImportError:
+    from forCreativeLabs.temp import (
+        WHITELIST_DOMAINS,
+        POLL_COMPONENTS,
+        generate_random_username,
+        generate_random_name,
+        TEMP_MAIL_PROXY_MODE,
+        TEMP_MAIL_PROXY_CONFIG,
+        apply_temp_mail_proxy,
+        TempMailClient,
+        PoofyMailClient,
+    )
 
-class TempMailClient:
-    def __init__(self):
-        self.session = requests.Session()
-        self.session.headers.update(_TEMP_MAIL_HEADERS)
-        self.email = None
-        self._seen_ids = set()
-
-    def get_email(self) -> str:
-        username = "".join(random.choices(string.ascii_lowercase + string.digits, k=12))
-        r = self.session.post(
-            f"{_TEMP_MAIL_BASE}/mailboxes/custom",
-            json={"username": username},
-            timeout=15,
-        )
-        r.raise_for_status()
-        self.email = r.json()["address"]
-        print(f"[Temp Mail] Created: {self.email}")
-        return self.email
-
-    def wait_for_activation_link(self, timeout: int = 60) -> str:
-        print("[Temp Mail] Gelen kutusu sorgulaniyor...")
-        deadline = time.time() + timeout
-        url = f"{_TEMP_MAIL_BASE}/mailboxes/{quote(self.email, safe='')}/messages"
-
-        while time.time() < deadline:
-            try:
-                r = self.session.post(url, params={"_": int(time.time() * 1000)}, timeout=15)
-                r.raise_for_status()
-                inbox = r.json()
-            except requests.RequestException as e:
-                print(f"[!] Inbox hatasi: {e}")
-                time.sleep(2)
-                continue
-
-            for msg in inbox.get("messages", []):
-                mid = msg["id"]
-                if mid in self._seen_ids:
-                    continue
-                self._seen_ids.add(mid)
-
-                print(f"[+] Yeni mail: {msg['subject']}  (from: {msg['from']})")
-                full_r = self.session.get(f"{_TEMP_MAIL_BASE}/messages/{mid}", timeout=15)
-                full_r.raise_for_status()
-                full = full_r.json()
-
-                parsed = full.get("parsedData") or {}
-                html = parsed.get("html", "") or ""
-                text = parsed.get("text", "") or ""
-                combined = f"{text} {html}"
-
-                # Trace linklerinden aktivasyon linkini bul
-                trace_links = re.findall(r'https://membership\.cyberlink\.com/prog/event/autoedm/trace_mem\.jsp\?[^\s"\'<>]+', combined)
-                for link in trace_links:
-                    link = link.replace("&amp;", "&")
-                    if "account-activate" in link or "Activate" in link or "active-member" in link:
-                        print(f"  -> Aktivasyon linki bulundu: {link[:80]}...")
-                        return link
-
-                # Fallback: Herhangi bir trace linki
-                if trace_links:
-                    link = trace_links[0].replace("&amp;", "&")
-                    print(f"  -> Link ayiklandi (fallback): {link[:80]}...")
-                    return link
-
-            print(f"[.] Inbox bos, 2s sonra tekrar...")
-            time.sleep(2)
-
-        raise TimeoutError("Aktivasyon maili gelmedi!")
 
 # ================= MemberAuth Enkripsyon =================
 
+def get_member_auth_public_key():
+    """Sunucudan MemberAuth RSA Acik Anahtarini ve Key ID (k)'yi dinamik olarak alir."""
+    try:
+        resp = requests.post(MEMBER_INIT_URL, json={"p": "myedit"}, headers=MEMBER_HEADERS, timeout=10)
+        resp.raise_for_status()
+        data = resp.json().get("info", {})
+        return data["public_key"], data["id"]
+    except Exception as e:
+        print(f"[!] MemberAuth init hatasi: {e}, statik anahtar kullaniliyor.")
+        return MEMBER_AUTH_PUB_KEY, MEMBER_AUTH_KEY_ID
+
 def create_member_auth_payload(user_data: dict):
     """MemberAuth API icin RSA-OAEP + AES-256-GCM sifreli payload uretir."""
-    der_bytes = base64.b64decode(MEMBER_AUTH_PUB_KEY)
+    pub_key_b64, key_id = get_member_auth_public_key()
+    der_bytes = base64.b64decode(pub_key_b64)
     public_key = serialization.load_der_public_key(der_bytes)
 
     # 1. Rastgele 256-bit AES-GCM Anahtari uret
@@ -471,7 +1803,7 @@ def create_member_auth_payload(user_data: dict):
     return {
         "a": a_param,
         "data": data_param,
-        "k": MEMBER_AUTH_KEY_ID,
+        "k": key_id,
     }, aes_key
 
 def decrypt_member_auth_response(response_b64: str, aes_key: bytes):
@@ -533,13 +1865,23 @@ def signup(email: str, password: str, lang: str = "enu", country: str = "US"):
         "nJoint": 62
     }
     payload, aes_key = create_member_auth_payload(user_data)
-    res = requests.post(SIGNUP_URL, json=payload, headers=MEMBER_HEADERS, timeout=30)
-    res.raise_for_status()
-    body = res.json()
-    if body.get("status") == "SUCCESS" and "info" in body:
-        decrypted = decrypt_member_auth_response(body["info"], aes_key)
-        return {"status": "SUCCESS", "info": decrypted}
-    return body
+    try:
+        res = requests.post(SIGNUP_URL, json=payload, headers=MEMBER_HEADERS, timeout=30)
+        if res.status_code == 202 or not res.text or not res.text.strip():
+            print(f"[DEBUG SIGNUP] HTTP {res.status_code} | Headers: {dict(res.headers)} | Yanit: '{res.text}'")
+            return {"status": "FAILED", "code": res.status_code, "error": f"Empty or non-JSON response (HTTP {res.status_code})"}
+        res.raise_for_status()
+        body = res.json()
+        if body.get("status") == "SUCCESS" and "info" in body:
+            decrypted = decrypt_member_auth_response(body["info"], aes_key)
+            return {"status": "SUCCESS", "info": decrypted}
+        return body
+    except Exception as e:
+        raw_text = getattr(res, 'text', '') if 'res' in locals() else ''
+        status = getattr(res, 'status_code', None) if 'res' in locals() else None
+        headers = dict(getattr(res, 'headers', {})) if 'res' in locals() else {}
+        print(f"[DEBUG SIGNUP] Exception: {e} | HTTP {status} | Headers: {headers} | Yanit: '{raw_text}'")
+        return {"status": "FAILED", "error": str(e)}
 
 def activate_account(activation_url: str):
     """Mail gelen aktivasyon linkini takip eder ve hesabi aktiflestirir."""
@@ -687,7 +2029,7 @@ def check_task_bonus(member_token: str, feature_id: str = "TextToImage"):
         return None
 
 def collect_all_bonuses(member_token: str):
-    """Kullanicinin tum aktif task bonuslarini (kredilerini) ve gunluk bonusunu toplar (toplam 174 kredi)."""
+    """Kullanicinin tum aktif task bonuslarini (kredilerini) ve gunluk bonusunu toplar (toplam 334 kredi)."""
     print("\n[Bonuses] Tum gunluk ve gorev bonuslari toplaniyor...")
     
     # 1. Gunluk Bonus (+3 Kredi)
@@ -697,15 +2039,26 @@ def collect_all_bonuses(member_token: str):
     except Exception as e:
         print(f"  [!] Gunluk bonus toplama hatasi: {e}")
         
-    # 2. Aktif Gorev Bonuslari (Toplam 171 Kredi)
+    # 2. Aktif Gorev Bonuslari (Toplam 331 Kredi + 3 Gunluk = 334 Kredi)
     active_tasks = [
-        "TextToImage",      # 14 Kredi
-        "AICollage",        # 6 Kredi
-        "AIReplacement",    # 6 Kredi
-        "TextToVideo",      # 50 Kredi
-        "ImageToVideo",     # 50 Kredi
-        "Storytelling",     # 40 Kredi
-        "LyricsToSong"      # 5 Kredi
+        "TextToImage",          # 14 Kredi
+        "AICollage",            # 3 Kredi
+        "AIReplacement",        # 6 Kredi
+        "TextToVideo",          # 50 Kredi
+        "ImageToVideo",         # 50 Kredi
+        "Storytelling",         # 40 Kredi
+        "LyricsToSong",         # 5 Kredi
+        "VideoToVideo",         # 50 Kredi (Sohbetle Video Duzenleme)
+        "AICinematicShorts",    # 40 Kredi (CineStory Sinematik Video)
+        "VideoAutoReframe",     # 20 Kredi (Video Kadrajlama)
+        "AITryOn_1",            # 6 Kredi (Kiyafet Deneme 1)
+        "AITryOn_2",            # 6 Kredi (Evcil Hayvan Kiyafet)
+        "AITryOn",              # 6 Kredi (Genel Kiyafet Deneme)
+        "TrendingAITemplates",  # 6 Kredi (Trend AI Sablonlari)
+        "AIHairstyleV2",        # 6 Kredi (AI Sac Modeli)
+        "AIPhotoSlideshow",     # 6 Kredi (AI Foto Slayt Gosterisi)
+        "AIHeadshotV2",         # 6 Kredi (AI Portre / Vesikalik)
+        "AIMusicGeneratorV2",   # 11 Kredi (AI Muzik Uretici)
     ]
     
     for task_id in active_tasks:
@@ -772,36 +2125,88 @@ def encrypt_myedit_aes_gcm_hex(aes_key: bytes, raw_bytes: bytes, timestamp_ms: i
     return cipher_bytes.hex()
 
 def get_subscription_token(member_token: str) -> str:
+    # subscriptions/auth istekleri, yeni hesap açılışlarında (500 'Unable to get total space')
+    # veya anlık istek çakışmalarında (429 'Too many requests') geçici hatalar verebilir.
+    # Görevin hemen düşmemesi için 5 saniye arayla maksimum 3 kez denenir.
+    max_retries = 3
+    retry_delay_sec = 5
+
     rsa_pub_key = get_myedit_rsa_public_key()
-    aes_key = AESGCM.generate_key(bit_length=256)
-    ts_ms = int(time.time() * 1000)
+    last_resp = None
 
-    key_param = rsa_encrypt_aes_key(rsa_pub_key, aes_key)
-    cl_sid_json = json.dumps({"cl_sid": [SID_AOL_POL]}, separators=(',', ':'))
-    receipt_param = encrypt_myedit_aes_gcm(aes_key, cl_sid_json, ts_ms, 0)
+    for attempt in range(max_retries):
+        aes_key = AESGCM.generate_key(bit_length=256)
+        ts_ms = int(time.time() * 1000)
 
-    headers = {
-        "User-Agent": HEADERS["User-Agent"],
-        "Authorization": f"Bearer {member_token}",
-        "Content-Type": "application/json",
-        "Origin": "https://myedit.online",
-        "Referer": "https://myedit.online/",
-    }
-    body = {
-        "product": "myedit",
-        "version": "3.9.0",
-        "versiontype": "3.9.0",
-        "platform": "web",
-        "receipt": receipt_param,
-        "key": key_param,
-        "timestamp": ts_ms,
-    }
-    resp = requests.post(SUB_AUTH_URL, json=body, headers=headers, timeout=30)
-    resp.raise_for_status()
-    return resp.json()["subscription_token"]
+        key_param = rsa_encrypt_aes_key(rsa_pub_key, aes_key)
+        cl_sid_json = json.dumps({"cl_sid": [SID_AOL_POL]}, separators=(',', ':'))
+        receipt_param = encrypt_myedit_aes_gcm(aes_key, cl_sid_json, ts_ms, 0)
+
+        headers = {
+            "User-Agent": HEADERS["User-Agent"],
+            "Authorization": f"Bearer {member_token}",
+            "Content-Type": "application/json",
+            "Origin": "https://myedit.online",
+            "Referer": "https://myedit.online/",
+        }
+        body = {
+            "product": "myedit",
+            "version": "3.9.0",
+            "versiontype": "3.9.0",
+            "platform": "web",
+            "receipt": receipt_param,
+            "key": key_param,
+            "timestamp": ts_ms,
+        }
+
+        try:
+            resp = requests.post(SUB_AUTH_URL, json=body, headers=headers, timeout=30)
+            last_resp = resp
+
+            # 401 token süresi bitti ve 403 kredi bitti durumları beklemeksizin hesap değişimine yönlendirilir
+            if resp.status_code == 401:
+                raise AuthExpiredError(f"Auth token expired on subscriptions/auth: {resp.text}")
+            if resp.status_code == 403:
+                raise CreditExhaustedError(f"Subscription auth forbidden/exhausted: {resp.text}")
+
+            if resp.status_code == 200:
+                data = resp.json()
+                if "subscription_token" in data:
+                    return data["subscription_token"]
+
+            # 429 (rate-limit) veya 500 (geçici bulut alanı senkronizasyon) hatasında 5 sn bekle ve tekrar dene
+            if resp.status_code in (429, 500, 502, 503, 504):
+                if attempt < max_retries - 1:
+                    print(f"[SUB_AUTH] Geçici sunucu cevabı ({resp.status_code}). {retry_delay_sec} sn sonra tekrar deneniyor ({attempt+1}/{max_retries})...")
+                    time.sleep(retry_delay_sec)
+                    continue
+
+            resp.raise_for_status()
+            return resp.json()["subscription_token"]
+
+        except (AuthExpiredError, CreditExhaustedError):
+            raise
+        except requests.exceptions.RequestException as e:
+            if attempt < max_retries - 1:
+                print(f"[SUB_AUTH] Bağlantı hatası ({e}). {retry_delay_sec} sn sonra tekrar deneniyor ({attempt+1}/{max_retries})...")
+                time.sleep(retry_delay_sec)
+                continue
+            raise
+
+    if last_resp is not None:
+        last_resp.raise_for_status()
+    raise RuntimeError("subscriptions/auth token 3 deneme sonucunda alınamadı.")
+
 
 def format_error_code(error) -> str:
     """Returns strictly the HTTP status code (e.g. '429', '500', '503', '504') for client/frontend log visibility."""
+    print(f"\n[KONSOL HATA DETAYI] -> {repr(error)}", flush=True)
+    if hasattr(error, 'response') and error.response is not None:
+        try:
+            print(f"[SUNUCU CEVAP METNİ] -> {error.response.text}", flush=True)
+        except Exception:
+            pass
+
     if not error:
         return "500"
     if isinstance(error, requests.exceptions.RequestException):
@@ -935,6 +2340,137 @@ class AuthExpiredError(Exception):
     """Raised when a member token is invalid or expired (Unauthorized)."""
     pass
 
+
+# ==============================================================================
+# CYBERLINK LIVE ACTION CREDITS MAPPING (Direct from CyberLink Featurelist SID ae44600d)
+# ==============================================================================
+CYBERLINK_ACTION_CREDITS = json.loads(
+    r"""{"genloop_1_request_cyberlink":1,"gen_1_img":1,"genvideo_1_sec_alibaba_happyhorse1.0_enable_1080p":8,"genvideo_1_sec_alibaba_happyhorse1.0_none_1080p":8,"genvideo_1_sec_bytedance_seedance2.0std_enable_720p":10,"genvideo_1_sec_bytedance_seedance2.0std_none_720p":10,"genvideo_1_sec_kling_o3pro_enable_1080p":6,"genvideo_1_sec_kling_o3pro_none_1080p":5,"genimage_1_img_google_gemini3pro_custom":3,"genimage_1_img_google_gemini3pro_template":6,"genimage_1_img_google_gemini3pro_template_none":6,"genimage_1_img_openai_gptimage2_custom":6,"genimage_1_img_openai_gptimage2_custom_enable":3,"genimage_1_img_openai_gptimage2_custom_none":3,"genimage_1_img_openai_gptimage2_template":6,"genimage_1_img_openai_gptimage2_template_none":3,"genvideo_1_sec_bytedance_seedance2.5std_enable_enable_720p":14,"genvideo_1_sec_bytedance_seedance2.5std_enable_none_720p":14,"genvideo_1_sec_bytedance_seedance2.5std_none_enable_720p":14,"genvideo_1_sec_bytedance_seedance2.5std_none_none_720p":14,"gen_2_img":2,"gen_3_img":4,"gen_4_img":4,"gen_1_img_custom-1f":3,"gen_1_img_custom-2f":3,"gen_1_img_custom-3f":3,"gen_1_img_custom-4f":3,"gen_1_img_tmpl-1f":3,"gen_1_img_tmpl-2f":3,"gen_1_img_tmpl-3f":3,"gen_1_img_tmpl-4f":3,"gen-pack_10_img":15,"gen-pack_20_img":50,"gen-pack_40_img":100,"gen_1_img_gemini":2,"gen_1_img_gemini3":6,"gen_1_img_gemini3_custom":6,"gen_1_img_gemini_custom":2,"gen_1_img_custom":2,"gen_1_img_tmpl":2,"genimage_1_img_google_gemini3.1flash_custom_none":3,"genimage_1_img_google_gemini3.1flash_template_none":8,"genimage_1_img_google_gemini3pro_custom_enable":6,"gen-pack_80_img":150,"genimage_1_img_openai_gptimage2.5sunburst_template_none":8,"gen_16_tmpl":2,"gen_16_tmpl_pdbg":2,"genaudio_1_music_google_lyria3pro_enable":5,"genaudio_1_music_google_lyria3pro_none":5,"genvideo_1_video_cyberlink_remotion_export":1,"genvideo_60_img_cyberlink_remotion_edit":5,"genimage_1_img_cyberlink_fluxdev1_none":1,"genimage_1_img_google_gemini3pro_enable":6,"genimage_1_img_openai_gptimage2_enable":5,"genimage_1_img_google_gemini2.5flash_template_none":3,"genimage_1_img_google_gemini3.1flash_custom_enable_pet":6,"genimage_1_img_google_gemini3.1flash_custom_none_pet":6,"genimage_1_img_google_gemini3pro_template_none_pet":6,"genimage_1_img_kling_o1_custom_enable":6,"genimage_1_img_kling_o1_custom_none":3,"genimage_1_img_kling_o1_template_none":3,"genimage_1_img_kling_o3_custom_enable":6,"genimage_1_img_kling_o3_custom_none":6,"gen-pack_100_img":30,"gen-pack_200_img":40,"gen-pack_50_img":20,"genimage_1_img_alibaba_qwenimage3.0_enable":3,"genimage_1_img_alibaba_qwenimage3.0_none":3,"genimage_1_img_alibaba_qwenimage3.0pro_enable":5,"genimage_1_img_alibaba_qwenimage3.0pro_none":5,"genimage_1_img_blackforest_flux2pro":5,"genimage_1_img_blackforest_flux2pro_enable":6,"genimage_1_img_blackforest_flux2pro_none":3,"genimage_1_img_bytedance_seedream5.0lite_enable":3,"genimage_1_img_bytedance_seedream5.0lite_none":3,"genimage_1_img_bytedance_seedream5.0pro_enable":5,"genimage_1_img_bytedance_seedream5.0pro_none":5,"genimage_1_img_cyberlink_qwen2511_enable":2,"genimage_1_img_cyberlink_qwen2511_none":2,"genimage_1_img_google_gemini2.5flash":2,"genimage_1_img_google_gemini2.5flash_enable":2,"genimage_1_img_google_gemini2.5flash_none":2,"genimage_1_img_google_gemini3.1flash_enable":5,"genimage_1_img_google_gemini3.1flashlite_enable":2,"genimage_1_img_google_gemini3.1flashlite_none":2,"genimage_1_img_google_gemini3.1flash_none":5,"genimage_1_img_google_gemini3pro":6,"genimage_1_img_google_gemini3pro_none":6,"genimage_1_img_google_gemininanobanana2.1_enable":4,"genimage_1_img_google_gemininanobanana2.1_none":4,"genimage_1_img_kling_o3_enable":3,"genimage_1_img_kling_o3_none":3,"genimage_1_img_openai_gptimage1.5":3,"genimage_1_img_openai_gptimage2.5flare_enable":5,"genimage_1_img_openai_gptimage2.5flare_none":5,"genimage_1_img_openai_gptimage2.5sunburst_enable":5,"genimage_1_img_openai_gptimage2.5sunburst_none":5,"genimage_1_img_openai_gptimage2.6flare_enable":5,"genimage_1_img_openai_gptimage2.6flare_none":5,"genimage_1_img_openai_gptimage2.6sunburst_enable":5,"genimage_1_img_openai_gptimage2.6sunburst_none":5,"genimage_1_img_openai_gptimage2_none":5,"genprompt_1_request_google_gemini-3.6-flash_motionbrush":1,"genprompt_1_request_google_gemini3.6flash_motionbrush":1,"gen_1_img_sketch":2,"gen-pixverseeffect-pro_5_sec_tmpl":25,"gen-pixverseeffect-pro_5_sec_tmpl_sound":25,"gen-pixverseeffect-pro_8_sec_tmpl":60,"gen-pixverseeffect-pro_8_sec_tmpl_sound":60,"gen-pixverseeffect-std_5_sec_tmpl":15,"gen-pixverseeffect-std_5_sec_tmpl_sound":15,"gen-pixverseeffect-std_8_sec_tmpl":40,"gen-pixverseeffect-std_8_sec_tmpl_sound":40,"gen-pro_10_sec":50,"gen-pro_10_sec_sound":50,"gen-pro_10_sec_tmpl":50,"gen-pro_10_sec_tmpl_sound":50,"gen-pro_4_sec_tmpl":25,"gen-pro_4_sec_tmpl_sound":25,"gen-pro_5_sec":25,"gen-pro_5_sec_sound":25,"gen-pro_5_sec_tmpl":25,"gen-pro_5_sec_tmpl_sound":25,"gen-std_10_sec":30,"gen-std_10_sec_sound":30,"gen-std_10_sec_tmpl":30,"gen-std_10_sec_tmpl_sound":30,"gen-std_4_sec_tmpl":15,"gen-std_4_sec_tmpl_sound":15,"gen-std_5_sec":15,"gen-std_5_sec_sound":15,"gen-std_5_sec_tmpl":15,"gen-std_5_sec_tmpl_sound":15,"gen-video_10_sec_kling_custom_pro_enable_startend":50,"gen-video_10_sec_kling_custom_pro_NONE_startend":50,"genvideo_1_sec_alibaba_custom_happyhorse1.0_enable_single_1080p":8,"genvideo_1_sec_alibaba_custom_happyhorse1.0_enable_single_720p":5,"genvideo_1_sec_alibaba_custom_happyhorse1.0_enable_startend_1080p":8,"genvideo_1_sec_alibaba_custom_happyhorse1.0_enable_startend_720p":5,"genvideo_1_sec_alibaba_custom_happyhorse1.0_none_single_1080p":8,"genvideo_1_sec_alibaba_custom_happyhorse1.0_none_single_720p":5,"genvideo_1_sec_alibaba_custom_happyhorse1.0_none_startend_1080p":8,"genvideo_1_sec_alibaba_custom_happyhorse1.0_none_startend_720p":5,"genvideo_1_sec_alibaba_custom_happyhorse1.1_enable_single_1080p":8,"genvideo_1_sec_alibaba_custom_happyhorse1.1_enable_single_720p":5,"genvideo_1_sec_alibaba_custom_happyhorse1.1_enable_startend_1080p":8,"genvideo_1_sec_alibaba_custom_happyhorse1.1_enable_startend_720p":5,"genvideo_1_sec_alibaba_custom_happyhorse1.1_none_single_1080p":8,"genvideo_1_sec_alibaba_custom_happyhorse1.1_none_single_720p":5,"genvideo_1_sec_alibaba_custom_happyhorse1.1_none_startend_1080p":8,"genvideo_1_sec_alibaba_custom_happyhorse1.1_none_startend_720p":5,"genvideo_1_sec_alibaba_custom_wan2.7_enable_single_1080p":8,"genvideo_1_sec_alibaba_custom_wan2.7_enable_single_720p":5,"genvideo_1_sec_alibaba_custom_wan2.7_enable_startend_1080p":8,"genvideo_1_sec_alibaba_custom_wan2.7_enable_startend_720p":5,"genvideo_1_sec_alibaba_custom_wan2.7_none_single_1080p":8,"genvideo_1_sec_alibaba_custom_wan2.7_none_single_720p":5,"genvideo_1_sec_alibaba_custom_wan2.7_none_startend_1080p":8,"genvideo_1_sec_alibaba_custom_wan2.7_none_startend_720p":5,"genvideo_1_sec_alibaba_custom_wan3.0_enable_single_1080p":10,"genvideo_1_sec_alibaba_custom_wan3.0_enable_single_480p":3,"genvideo_1_sec_alibaba_custom_wan3.0_enable_single_720p":5,"genvideo_1_sec_alibaba_custom_wan3.0_enable_startend_1080p":10,"genvideo_1_sec_alibaba_custom_wan3.0_enable_startend_480p":3,"genvideo_1_sec_alibaba_custom_wan3.0_enable_startend_720p":5,"genvideo_1_sec_alibaba_custom_wan3.0_none_single_1080p":10,"genvideo_1_sec_alibaba_custom_wan3.0_none_single_480p":3,"genvideo_1_sec_alibaba_custom_wan3.0_none_single_720p":5,"genvideo_1_sec_alibaba_custom_wan3.0_none_startend_1080p":10,"genvideo_1_sec_alibaba_custom_wan3.0_none_startend_480p":3,"genvideo_1_sec_alibaba_custom_wan3.0_none_startend_720p":5,"genvideo_1_sec_blackforest_custom_flux3_enable_single_1080p":15,"genvideo_1_sec_blackforest_custom_flux3_enable_single_2k":20,"genvideo_1_sec_blackforest_custom_flux3_enable_single_4k":35,"genvideo_1_sec_blackforest_custom_flux3_enable_single_720p":9,"genvideo_1_sec_blackforest_custom_flux3_enable_startend_1080p":15,"genvideo_1_sec_blackforest_custom_flux3_enable_startend_2k":20,"genvideo_1_sec_blackforest_custom_flux3_enable_startend_4k":35,"genvideo_1_sec_blackforest_custom_flux3_enable_startend_720p":9,"genvideo_1_sec_blackforest_custom_flux3_none_single_1080p":15,"genvideo_1_sec_blackforest_custom_flux3_none_single_2k":20,"genvideo_1_sec_blackforest_custom_flux3_none_single_4k":35,"genvideo_1_sec_blackforest_custom_flux3_none_single_720p":9,"genvideo_1_sec_blackforest_custom_flux3_none_startend_1080p":15,"genvideo_1_sec_blackforest_custom_flux3_none_startend_2k":20,"genvideo_1_sec_blackforest_custom_flux3_none_startend_4k":35,"genvideo_1_sec_blackforest_custom_flux3_none_startend_720p":9,"genvideo_1_sec_bytedance_custom_seedance2.0fast_enable_single_480p":4,"genvideo_1_sec_bytedance_custom_seedance2.0fast_enable_single_720p":8,"genvideo_1_sec_bytedance_custom_seedance2.0fast_enable_startend_480p":4,"genvideo_1_sec_bytedance_custom_seedance2.0fast_enable_startend_720p":8,"genvideo_1_sec_bytedance_custom_seedance2.0fast_none_single_480p":4,"genvideo_1_sec_bytedance_custom_seedance2.0fast_none_single_720p":8,"genvideo_1_sec_bytedance_custom_seedance2.0fast_none_startend_480p":4,"genvideo_1_sec_bytedance_custom_seedance2.0fast_none_startend_720p":8,"genvideo_1_sec_bytedance_custom_seedance2.0mini_enable_single_480p":3,"genvideo_1_sec_bytedance_custom_seedance2.0mini_enable_single_720p":5,"genvideo_1_sec_bytedance_custom_seedance2.0mini_enable_startend_480p":3,"genvideo_1_sec_bytedance_custom_seedance2.0mini_enable_startend_720p":5,"genvideo_1_sec_bytedance_custom_seedance2.0mini_none_single_480p":3,"genvideo_1_sec_bytedance_custom_seedance2.0mini_none_single_720p":5,"genvideo_1_sec_bytedance_custom_seedance2.0mini_none_startend_480p":3,"genvideo_1_sec_bytedance_custom_seedance2.0mini_none_startend_720p":5,"genvideo_1_sec_bytedance_custom_seedance2.0std_enable_single_1080p":20,"genvideo_1_sec_bytedance_custom_seedance2.0std_enable_single_480p":5,"genvideo_1_sec_bytedance_custom_seedance2.0std_enable_single_4K":40,"genvideo_1_sec_bytedance_custom_seedance2.0std_enable_single_720p":10,"genvideo_1_sec_bytedance_custom_seedance2.0std_enable_startend_1080p":20,"genvideo_1_sec_bytedance_custom_seedance2.0std_enable_startend_480p":5,"genvideo_1_sec_bytedance_custom_seedance2.0std_enable_startend_4K":40,"genvideo_1_sec_bytedance_custom_seedance2.0std_enable_startend_720p":10,"genvideo_1_sec_bytedance_custom_seedance2.0std_none_single_1080p":20,"genvideo_1_sec_bytedance_custom_seedance2.0std_none_single_480p":5,"genvideo_1_sec_bytedance_custom_seedance2.0std_none_single_4K":40,"genvideo_1_sec_bytedance_custom_seedance2.0std_none_single_720p":10,"genvideo_1_sec_bytedance_custom_seedance2.0std_none_startend_1080p":20,"genvideo_1_sec_bytedance_custom_seedance2.0std_none_startend_480p":5,"genvideo_1_sec_bytedance_custom_seedance2.0std_none_startend_4K":40,"genvideo_1_sec_bytedance_custom_seedance2.0std_none_startend_720p":10,"genvideo_1_sec_bytedance_custom_seedance2.5std_enable_single_1080p":30,"genvideo_1_sec_bytedance_custom_seedance2.5std_enable_single_480p":6,"genvideo_1_sec_bytedance_custom_seedance2.5std_enable_single_720p":14,"genvideo_1_sec_bytedance_custom_seedance2.5std_enable_startend_1080p":30,"genvideo_1_sec_bytedance_custom_seedance2.5std_enable_startend_480p":6,"genvideo_1_sec_bytedance_custom_seedance2.5std_enable_startend_720p":14,"genvideo_1_sec_bytedance_custom_seedance2.5std_none_single_1080p":30,"genvideo_1_sec_bytedance_custom_seedance2.5std_none_single_480p":6,"genvideo_1_sec_bytedance_custom_seedance2.5std_none_single_720p":14,"genvideo_1_sec_bytedance_custom_seedance2.5std_none_startend_1080p":30,"genvideo_1_sec_bytedance_custom_seedance2.5std_none_startend_480p":6,"genvideo_1_sec_bytedance_custom_seedance2.5std_none_startend_720p":14,"genvideo_1_sec_google_custom_geminiomni1.1flash_enable_single_1080p":8,"genvideo_1_sec_google_custom_geminiomni1.1flash_enable_single_360p":2,"genvideo_1_sec_google_custom_geminiomni1.1flash_enable_single_4k":15,"genvideo_1_sec_google_custom_geminiomni1.1flash_enable_single_720p":5,"genvideo_1_sec_google_custom_geminiomni1.1flash_enable_startend_1080p":8,"genvideo_1_sec_google_custom_geminiomni1.1flash_enable_startend_360p":2,"genvideo_1_sec_google_custom_geminiomni1.1flash_enable_startend_4k":15,"genvideo_1_sec_google_custom_geminiomni1.1flash_enable_startend_720p":5,"genvideo_1_sec_google_custom_geminiomni1.1flash_none_single_1080p":8,"genvideo_1_sec_google_custom_geminiomni1.1flash_none_single_360p":2,"genvideo_1_sec_google_custom_geminiomni1.1flash_none_single_4k":15,"genvideo_1_sec_google_custom_geminiomni1.1flash_none_single_720p":5,"genvideo_1_sec_google_custom_geminiomni1.1flash_none_startend_1080p":8,"genvideo_1_sec_google_custom_geminiomni1.1flash_none_startend_360p":2,"genvideo_1_sec_google_custom_geminiomni1.1flash_none_startend_4k":15,"genvideo_1_sec_google_custom_geminiomni1.1flash_none_startend_720p":5,"genvideo_1_sec_google_custom_geminiomni1.2flash_enable_single_1080p":7,"genvideo_1_sec_google_custom_geminiomni1.2flash_enable_single_360p":2,"genvideo_1_sec_google_custom_geminiomni1.2flash_enable_single_4k":14,"genvideo_1_sec_google_custom_geminiomni1.2flash_enable_single_720p":5,"genvideo_1_sec_google_custom_geminiomni1.2flash_enable_startend_1080p":7,"genvideo_1_sec_google_custom_geminiomni1.2flash_enable_startend_360p":2,"genvideo_1_sec_google_custom_geminiomni1.2flash_enable_startend_4k":14,"genvideo_1_sec_google_custom_geminiomni1.2flash_enable_startend_720p":5,"genvideo_1_sec_google_custom_geminiomni1.2flash_none_single_1080p":7,"genvideo_1_sec_google_custom_geminiomni1.2flash_none_single_360p":2,"genvideo_1_sec_google_custom_geminiomni1.2flash_none_single_4k":14,"genvideo_1_sec_google_custom_geminiomni1.2flash_none_single_720p":5,"genvideo_1_sec_google_custom_geminiomni1.2flash_none_startend_1080p":7,"genvideo_1_sec_google_custom_geminiomni1.2flash_none_startend_360p":2,"genvideo_1_sec_google_custom_geminiomni1.2flash_none_startend_4k":14,"genvideo_1_sec_google_custom_geminiomni1.2flash_none_startend_720p":5,"genvideo_1_sec_google_custom_geminiomniflash_enable_single_720p":5,"genvideo_1_sec_google_custom_geminiomniflash_enable_startend_720p":5,"genvideo_1_sec_google_custom_geminiomniflash_none_single_720p":5,"genvideo_1_sec_google_custom_geminiomniflash_none_startend_720p":5,"genvideo_1_sec_google_custom_veo3.1fast_enable_single":8,"genvideo_1_sec_google_custom_veo3.1fast_enable_startend":8,"genvideo_1_sec_google_custom_veo3.1fast_none_single":5,"genvideo_1_sec_google_custom_veo3.1fast_none_startend":5,"genvideo_1_sec_google_custom_veo3.1lite_enable_single_1080p":5,"genvideo_1_sec_google_custom_veo3.1lite_enable_single_720p":3,"genvideo_1_sec_google_custom_veo3.1lite_enable_startend_1080p":5,"genvideo_1_sec_google_custom_veo3.1lite_enable_startend_720p":3,"genvideo_1_sec_google_custom_veo3.1lite_none_single_1080p":3,"genvideo_1_sec_google_custom_veo3.1lite_none_single_720p":2,"genvideo_1_sec_google_custom_veo3.1lite_none_startend_1080p":3,"genvideo_1_sec_google_custom_veo3.1lite_none_startend_720p":2,"genvideo_1_sec_google_custom_veo3.1std_enable_single":18,"genvideo_1_sec_google_custom_veo3.1std_enable_startend":18,"genvideo_1_sec_google_custom_veo3.1std_none_single":10,"genvideo_1_sec_google_custom_veo3.1std_none_startend":10,"genvideo_1_sec_kling_custom_2.5pro_enable_single":5,"genvideo_1_sec_kling_custom_2.5pro_enable_startend":5,"genvideo_1_sec_kling_custom_2.5pro_none_single":5,"genvideo_1_sec_kling_custom_2.5pro_none_startend":5,"genvideo_1_sec_kling_custom_2.5std_enable_single":3,"genvideo_1_sec_kling_custom_2.5std_none_single":3,"genvideo_1_sec_kling_custom_2.6pro_enable_single":8,"genvideo_1_sec_kling_custom_2.6pro_enable_startend":8,"genvideo_1_sec_kling_custom_2.6pro_none_single":5,"genvideo_1_sec_kling_custom_2.6pro_none_startend":5,"genvideo_1_sec_kling_custom_3.0pro_enable_single_1080p":8,"genvideo_1_sec_kling_custom_3.0pro_enable_startend_1080p":8,"genvideo_1_sec_kling_custom_3.0pro_none_single_1080p":5,"genvideo_1_sec_kling_custom_3.0pro_none_startend_1080p":5,"genvideo_1_sec_kling_custom_3.0std_enable_single_720p":6,"genvideo_1_sec_kling_custom_3.0std_enable_startend_720p":6,"genvideo_1_sec_kling_custom_3.0std_none_single_720p":4,"genvideo_1_sec_kling_custom_3.0std_none_startend_720p":4,"genvideo_1_sec_kling_custom_4.0flash_enable_single_720p":6,"genvideo_1_sec_kling_custom_4.0flash_enable_startend_720p":6,"genvideo_1_sec_kling_custom_4.0std_enable_single_1080p":14,"genvideo_1_sec_kling_custom_4.0std_enable_single_720p":9,"genvideo_1_sec_kling_custom_4.0std_enable_startend_1080p":14,"genvideo_1_sec_kling_custom_4.0std_enable_startend_720p":9,"genvideo_1_sec_kling_custom_o1pro_enable_single":6,"genvideo_1_sec_kling_custom_o1pro_enable_startend":6,"genvideo_1_sec_kling_custom_o1pro_none_single":6,"genvideo_1_sec_kling_custom_o1pro_none_startend":6,"genvideo_1_sec_kling_custom_o1std_enable_single":4,"genvideo_1_sec_kling_custom_o1std_enable_startend":4,"genvideo_1_sec_kling_custom_o1std_none_single":4,"genvideo_1_sec_kling_custom_o1std_none_startend":4,"genvideo_1_sec_kling_custom_o3pro_enable_single_1080p":6,"genvideo_1_sec_kling_custom_o3pro_enable_startend_1080p":6,"genvideo_1_sec_kling_custom_o3pro_none_single_1080p":5,"genvideo_1_sec_kling_custom_o3pro_none_startend_1080p":5,"genvideo_1_sec_kling_custom_o3std_enable_single_720p":5,"genvideo_1_sec_kling_custom_o3std_enable_startend_720p":5,"genvideo_1_sec_kling_custom_o3std_none_single_720p":4,"genvideo_1_sec_kling_custom_o3std_none_startend_720p":4,"genvideo_1_sec_minimax_custom_minimaxh3_enable_single_2k":8,"genvideo_1_sec_minimax_custom_minimaxh3_enable_single_768p":5,"genvideo_1_sec_minimax_custom_minimaxh3_enable_startend_2k":8,"genvideo_1_sec_minimax_custom_minimaxh3_enable_startend_768p":5,"genvideo_1_sec_minimax_custom_minimaxh3max_enable_single_480p":3,"genvideo_1_sec_minimax_custom_minimaxh3max_enable_single_768p":5,"genvideo_1_sec_minimax_custom_minimaxh3max_enable_startend_480p":3,"genvideo_1_sec_minimax_custom_minimaxh3max_enable_startend_768p":5,"genvideo_1_sec_minimax_custom_minimaxh3max_none_single_480p":3,"genvideo_1_sec_minimax_custom_minimaxh3max_none_single_768p":5,"genvideo_1_sec_minimax_custom_minimaxh3max_none_startend_480p":3,"genvideo_1_sec_minimax_custom_minimaxh3max_none_startend_768p":5,"genvideo_1_sec_minimax_custom_minimaxh3_none_single_2k":8,"genvideo_1_sec_minimax_custom_minimaxh3_none_single_768p":5,"genvideo_1_sec_minimax_custom_minimaxh3_none_startend_2k":8,"genvideo_1_sec_minimax_custom_minimaxh3_none_startend_768p":5,"genvideo_1_sec_motivai_custom_pixverse6_enable_single_1080p":4,"genvideo_1_sec_motivai_custom_pixverse6_enable_single_720p":2,"genvideo_1_sec_motivai_custom_pixverse6_enable_startend_1080p":6,"genvideo_1_sec_motivai_custom_pixverse6_enable_startend_720p":3,"genvideo_1_sec_motivai_custom_pixverse6_none_single_1080p":4,"genvideo_1_sec_motivai_custom_pixverse6_none_single_720p":2,"genvideo_1_sec_motivai_custom_pixverse6_none_startend_1080p":6,"genvideo_1_sec_motivai_custom_pixverse6_none_startend_720p":3,"genvideo_1_sec_openai_custom_sora2pro_enable_single":18,"genvideo_1_sec_openai_custom_sora2pro_none_single":18,"genvideo_1_sec_openai_custom_sora2std_enable_single":6,"genvideo_1_sec_openai_custom_sora2std_none_single":6,"genvideo_1_sec_runway_custom_gen4turbo_enable_single":3,"genvideo_1_sec_runway_custom_gen4turbo_none_single":3,"genvideo_1_sec_vidu_custom_q2pro_enable_single":5,"genvideo_1_sec_vidu_custom_q2pro_enable_startend":5,"genvideo_1_sec_vidu_custom_q2pro_none_single":5,"genvideo_1_sec_vidu_custom_q2pro_none_startend":5,"genvideo_1_sec_vidu_custom_q2turbo_enable_single":3,"genvideo_1_sec_vidu_custom_q2turbo_enable_startend":3,"genvideo_1_sec_vidu_custom_q2turbo_none_single":3,"genvideo_1_sec_vidu_custom_q2turbo_none_startend":3,"genvideo_1_sec_vidu_custom_q3pro_enable_single_1080p":6,"genvideo_1_sec_vidu_custom_q3pro_enable_startend_1080p":6,"genvideo_1_sec_vidu_custom_q3pro_none_single_1080p":6,"genvideo_1_sec_vidu_custom_q3pro_none_startend_1080p":6,"genvideo_1_sec_vidu_custom_q3turbo_enable_single_720p":3,"genvideo_1_sec_vidu_custom_q3turbo_enable_startend_720p":3,"genvideo_1_sec_vidu_custom_q3turbo_none_single_720p":3,"genvideo_1_sec_vidu_custom_q3turbo_none_startend_720p":3,"genvideo_1_sec_vidu_custom_q4_enable_single_1080p":6,"genvideo_1_sec_vidu_custom_q4_enable_single_2k":9,"genvideo_1_sec_vidu_custom_q4_enable_single_4k":19,"genvideo_1_sec_vidu_custom_q4_enable_single_540p":2,"genvideo_1_sec_vidu_custom_q4_enable_single_720p":5,"genvideo_1_sec_vidu_custom_q4_enable_startend_1080p":6,"genvideo_1_sec_vidu_custom_q4_enable_startend_2k":9,"genvideo_1_sec_vidu_custom_q4_enable_startend_4k":19,"genvideo_1_sec_vidu_custom_q4_enable_startend_540p":2,"genvideo_1_sec_vidu_custom_q4_enable_startend_720p":5,"genvideo_1_sec_vidu_custom_q4_none_single_1080p":6,"genvideo_1_sec_vidu_custom_q4_none_single_2k":9,"genvideo_1_sec_vidu_custom_q4_none_single_4k":19,"genvideo_1_sec_vidu_custom_q4_none_single_540p":2,"genvideo_1_sec_vidu_custom_q4_none_single_720p":5,"genvideo_1_sec_vidu_custom_q4_none_startend_1080p":6,"genvideo_1_sec_vidu_custom_q4_none_startend_2k":9,"genvideo_1_sec_vidu_custom_q4_none_startend_4k":19,"genvideo_1_sec_vidu_custom_q4_none_startend_540p":2,"genvideo_1_sec_vidu_custom_q4_none_startend_720p":5,"gen-video_4_sec_google_custom_master_enable_single":90,"gen-video_4_sec_google_custom_master_enable_startend":90,"gen-video_4_sec_google_custom_master_NONE_single":50,"gen-video_4_sec_google_custom_master_NONE_startend":50,"gen-video_5_sec_kling_custom_pro_enable_startend":25,"gen-video_5_sec_kling_custom_pro_NONE_startend":25,"gen-video_8_sec_google_custom_master_enable_single":180,"gen-video_8_sec_google_custom_master_enable_startend":180,"gen-video_8_sec_google_custom_master_NONE_single":100,"gen-video_8_sec_google_custom_master_NONE_startend":100,"gen-vidueffect_10_sec_tmpl":30,"gen-vidueffect_10_sec_tmpl_sound":30,"gen-vidueffect_4_sec_tmpl":15,"gen-vidueffect_4_sec_tmpl_sound":15,"gen-vidueffect-pro_4_sec_tmpl":25,"gen-vidueffect-pro_4_sec_tmpl_sound":25,"gen-vidueffect-pro_5_sec_tmpl":30,"gen-vidueffect-pro_5_sec_tmpl_sound":30,"gen-vidur2v_5_sec_tmpl":25,"gen-vidur2v_5_sec_tmpl_sound":25,"gen-audio_1_song_cyberlink":5,"genaudio_1_song_google_lyria3pro_enable":5,"genimage_1_img_google_gemini3.1flash":5,"genvideo_1_sec_alibaba_happyhorse1.0_enable_720p":5,"genvideo_1_sec_alibaba_happyhorse1.0_none_720p":5,"genvideo_1_sec_alibaba_happyhorse1.1_enable_1080p":8,"genvideo_1_sec_alibaba_happyhorse1.1_enable_720p":5,"genvideo_1_sec_alibaba_happyhorse1.1_none_1080p":8,"genvideo_1_sec_alibaba_happyhorse1.1_none_720p":5,"genvideo_1_sec_alibaba_wan2.7_enable_1080p":8,"genvideo_1_sec_alibaba_wan2.7_enable_720p":5,"genvideo_1_sec_alibaba_wan2.7_none_1080p":8,"genvideo_1_sec_alibaba_wan2.7_none_720p":5,"genvideo_1_sec_alibaba_wan3.0_enable_1080p":10,"genvideo_1_sec_alibaba_wan3.0_enable_480p":3,"genvideo_1_sec_alibaba_wan3.0_enable_720p":5,"genvideo_1_sec_alibaba_wan3.0_none_1080p":10,"genvideo_1_sec_alibaba_wan3.0_none_480p":3,"genvideo_1_sec_alibaba_wan3.0_none_720p":5,"genvideo_1_sec_blackforest_flux3_enable_1080p":15,"genvideo_1_sec_blackforest_flux3_enable_2k":20,"genvideo_1_sec_blackforest_flux3_enable_4k":35,"genvideo_1_sec_blackforest_flux3_enable_720p":9,"genvideo_1_sec_blackforest_flux3_none_1080p":15,"genvideo_1_sec_blackforest_flux3_none_2k":20,"genvideo_1_sec_blackforest_flux3_none_4k":35,"genvideo_1_sec_blackforest_flux3_none_720p":9,"genvideo_1_sec_bytedance_seedance2.0fast_enable_480p":4,"genvideo_1_sec_bytedance_seedance2.0fast_enable_480p_motionbrush":4,"genvideo_1_sec_bytedance_seedance2.0fast_enable_720p":8,"genvideo_1_sec_bytedance_seedance2.0fast_enable_720p_motionbrush":8,"genvideo_1_sec_bytedance_seedance2.0fast_none_480p":4,"genvideo_1_sec_bytedance_seedance2.0fast_none_480p_motionbrush":4,"genvideo_1_sec_bytedance_seedance2.0fast_none_720p":8,"genvideo_1_sec_bytedance_seedance2.0fast_none_720p_motionbrush":8,"genvideo_1_sec_bytedance_seedance2.0mini_enable_480p":3,"genvideo_1_sec_bytedance_seedance2.0mini_enable_480p_motionbrush":3,"genvideo_1_sec_bytedance_seedance2.0mini_enable_720p":5,"genvideo_1_sec_bytedance_seedance2.0mini_enable_720p_motionbrush":5,"genvideo_1_sec_bytedance_seedance2.0mini_none_480p":3,"genvideo_1_sec_bytedance_seedance2.0mini_none_480p_motionbrush":3,"genvideo_1_sec_bytedance_seedance2.0mini_none_720p":5,"genvideo_1_sec_bytedance_seedance2.0mini_none_720p_motionbrush":5,"genvideo_1_sec_bytedance_seedance2.0std_enable_1080p":20,"genvideo_1_sec_bytedance_seedance2.0std_enable_1080p_motionbrush":20,"genvideo_1_sec_bytedance_seedance2.0std_enable_480p":5,"genvideo_1_sec_bytedance_seedance2.0std_enable_480p_motionbrush":5,"genvideo_1_sec_bytedance_seedance2.0std_enable_4K":40,"genvideo_1_sec_bytedance_seedance2.0std_enable_4k_motionbrush":40,"genvideo_1_sec_bytedance_seedance2.0std_enable_720p_motionbrush":10,"genvideo_1_sec_bytedance_seedance2.0std_none_1080p":20,"genvideo_1_sec_bytedance_seedance2.0std_none_1080p_motionbrush":20,"genvideo_1_sec_bytedance_seedance2.0std_none_480p":5,"genvideo_1_sec_bytedance_seedance2.0std_none_480p_motionbrush":5,"genvideo_1_sec_bytedance_seedance2.0std_none_4K":40,"genvideo_1_sec_bytedance_seedance2.0std_none_4k_motionbrush":40,"genvideo_1_sec_bytedance_seedance2.0std_none_720p_motionbrush":10,"genvideo_1_sec_bytedance_seedance2.5std_enable_1080p":30,"genvideo_1_sec_bytedance_seedance2.5std_enable_480p":6,"genvideo_1_sec_bytedance_seedance2.5std_enable_720p":14,"genvideo_1_sec_bytedance_seedance2.5std_none_1080p":30,"genvideo_1_sec_bytedance_seedance2.5std_none_480p":6,"genvideo_1_sec_bytedance_seedance2.5std_none_720p":14,"genvideo_1_sec_google_geminiomni1.1flash_enable_1080p":8,"genvideo_1_sec_google_geminiomni1.1flash_enable_360p":2,"genvideo_1_sec_google_geminiomni1.1flash_enable_4k":15,"genvideo_1_sec_google_geminiomni1.1flash_enable_720p":5,"genvideo_1_sec_google_geminiomni1.1flash_none_1080p":8,"genvideo_1_sec_google_geminiomni1.1flash_none_360p":2,"genvideo_1_sec_google_geminiomni1.1flash_none_4k":15,"genvideo_1_sec_google_geminiomni1.1flash_none_720p":5,"genvideo_1_sec_google_geminiomni1.2flash_enable_1080p":7,"genvideo_1_sec_google_geminiomni1.2flash_enable_360p":2,"genvideo_1_sec_google_geminiomni1.2flash_enable_4k":14,"genvideo_1_sec_google_geminiomni1.2flash_enable_720p":5,"genvideo_1_sec_google_geminiomni1.2flash_none_1080p":7,"genvideo_1_sec_google_geminiomni1.2flash_none_360p":2,"genvideo_1_sec_google_geminiomni1.2flash_none_4k":14,"genvideo_1_sec_google_geminiomni1.2flash_none_720p":5,"genvideo_1_sec_google_geminiomniflash_enable_720p":5,"genvideo_1_sec_google_geminiomniflash_none_720p":5,"genvideo_1_sec_kling_4.0flash_enable_720p":6,"genvideo_1_sec_kling_4.0std_enable_1080p":14,"genvideo_1_sec_kling_4.0std_enable_720p":9,"genvideo_1_sec_kling_o34k_enable_4k":14,"genvideo_1_sec_kling_o34k_none_4k":14,"genvideo_1_sec_kling_o3std_enable_720p":5,"genvideo_1_sec_kling_o3std_none_720p":4,"genvideo_1_sec_minimax_minimaxh3_enable_2k":8,"genvideo_1_sec_minimax_minimaxh3_enable_768p":5,"genvideo_1_sec_minimax_minimaxh3max_enable_480p":3,"genvideo_1_sec_minimax_minimaxh3max_enable_768p":5,"genvideo_1_sec_minimax_minimaxh3max_none_480p":3,"genvideo_1_sec_minimax_minimaxh3max_none_768p":5,"genvideo_1_sec_minimax_minimaxh3_none_2k":8,"genvideo_1_sec_minimax_minimaxh3_none_768p":5,"genvideo_1_sec_motivai_pixverse6_enable_1080p":6,"genvideo_1_sec_motivai_pixverse6_enable_540p":2,"genvideo_1_sec_motivai_pixverse6_enable_720p":3,"genvideo_1_sec_motivai_pixverse6_none_1080p":4,"genvideo_1_sec_motivai_pixverse6_none_540p":1,"genvideo_1_sec_motivai_pixverse6_none_720p":2,"genvideo_1_sec_vidu_q3_enable_1080p":5,"genvideo_1_sec_vidu_q3_enable_540p":3,"genvideo_1_sec_vidu_q3_enable_720p":4,"genvideo_1_sec_vidu_q3mix_enable_1080p":9,"genvideo_1_sec_vidu_q3mix_enable_720p":7,"genvideo_1_sec_vidu_q3mix_none_1080p":9,"genvideo_1_sec_vidu_q3mix_none_720p":7,"genvideo_1_sec_vidu_q3_none_1080p":5,"genvideo_1_sec_vidu_q3_none_540p":3,"genvideo_1_sec_vidu_q3_none_720p":4,"genvideo_1_sec_vidu_q3turbo_enable_1080p":4,"genvideo_1_sec_vidu_q3turbo_enable_540p":2,"genvideo_1_sec_vidu_q3turbo_enable_720p":3,"genvideo_1_sec_vidu_q3turbo_none_1080p":4,"genvideo_1_sec_vidu_q3turbo_none_540p":2,"genvideo_1_sec_vidu_q3turbo_none_720p":3,"gen-audio_10_sec":3,"gen-audio_20_sec":3,"trans-aud_60_sec":2,"genaudio_1000_char_aws":2,"genaudio_1000_char_cl":2,"genaudio_1000_char_elevenlabs":3,"genaudio_1000_char_elevenlabs_elevenv3":3,"genaudio_1000_char_elevenlabs_elevenv4":4,"genaudio_1000_char_google_gemini3.1flashpreview":2,"genaudio_1000_char_voiceclone":5,"genscript_60_sec_cyberlink":5,"gen_1_img_flux":1,"gen_2_img_flux":2,"gen_4_img_flux":4,"genimage_1_img_alibaba_qwenimage3.0_enable_1k":2,"genimage_1_img_alibaba_qwenimage3.0_enable_2k":3,"genimage_1_img_alibaba_qwenimage3.0_none_1k":2,"genimage_1_img_alibaba_qwenimage3.0_none_2k":3,"genimage_1_img_alibaba_qwenimage3.0pro_enable_1k":3,"genimage_1_img_alibaba_qwenimage3.0pro_enable_2k":5,"genimage_1_img_alibaba_qwenimage3.0pro_none_1k":3,"genimage_1_img_alibaba_qwenimage3.0pro_none_2k":5,"genimage_1_img_blackforest_flux2pro_enable_1k":3,"genimage_1_img_blackforest_flux2pro_enable_1K":3,"genimage_1_img_blackforest_flux2pro_enable_2k":6,"genimage_1_img_blackforest_flux2pro_enable_2K":6,"genimage_1_img_blackforest_flux2pro_none_1k":2,"genimage_1_img_blackforest_flux2pro_none_1K":2,"genimage_1_img_blackforest_flux2pro_none_2k":5,"genimage_1_img_blackforest_flux2pro_none_2K":5,"genimage_1_img_bytedance_seedream5.0lite_enable_2k":3,"genimage_1_img_bytedance_seedream5.0lite_enable_2K":3,"genimage_1_img_bytedance_seedream5.0lite_enable_3k":3,"genimage_1_img_bytedance_seedream5.0lite_enable_3K":3,"genimage_1_img_bytedance_seedream5.0lite_none_2k":3,"genimage_1_img_bytedance_seedream5.0lite_none_2K":3,"genimage_1_img_bytedance_seedream5.0lite_none_3k":3,"genimage_1_img_bytedance_seedream5.0lite_none_3K":3,"genimage_1_img_bytedance_seedream5.0pro_enable_1k":3,"genimage_1_img_bytedance_seedream5.0pro_enable_1K":3,"genimage_1_img_bytedance_seedream5.0pro_enable_2k":5,"genimage_1_img_bytedance_seedream5.0pro_enable_2K":5,"genimage_1_img_bytedance_seedream5.0pro_none_1k":3,"genimage_1_img_bytedance_seedream5.0pro_none_1K":3,"genimage_1_img_bytedance_seedream5.0pro_none_2k":5,"genimage_1_img_bytedance_seedream5.0pro_none_2K":5,"genimage_1_img_cyberlink_fluxdev1_none_1k":1,"genimage_1_img_cyberlink_fluxdev1_none_1K":1,"genimage_1_img_cyberlink_stablediffusion_enable":1,"genimage_1_img_cyberlink_stablediffusion_enable_1k":1,"genimage_1_img_cyberlink_stablediffusion_enable_1K":1,"genimage_1_img_cyberlink_stablediffusion_none":1,"genimage_1_img_cyberlink_stablediffusion_none_1k":1,"genimage_1_img_cyberlink_stablediffusion_none_1K":1,"genimage_1_img_cyberlink_zimageturbo_none":2,"genimage_1_img_cyberlink_zimageturbo_none_1k":1,"genimage_1_img_cyberlink_zimageturbo_none_1K":1,"genimage_1_img_cyberlink_zimageturbo_none_2k":2,"genimage_1_img_cyberlink_zimageturbo_none_2K":2,"genimage_1_img_google_gemini2.5flash_enable_1k":2,"genimage_1_img_google_gemini2.5flash_enable_1K":2,"genimage_1_img_google_gemini2.5flash_none_1k":2,"genimage_1_img_google_gemini2.5flash_none_1K":2,"genimage_1_img_google_gemini3.1flash_enable_1k":3,"genimage_1_img_google_gemini3.1flash_enable_1K":3,"genimage_1_img_google_gemini3.1flash_enable_2k":5,"genimage_1_img_google_gemini3.1flash_enable_2K":5,"genimage_1_img_google_gemini3.1flash_enable_4k":7,"genimage_1_img_google_gemini3.1flash_enable_4K":7,"genimage_1_img_google_gemini3.1flashlite_enable_1k":2,"genimage_1_img_google_gemini3.1flashlite_enable_1K":2,"genimage_1_img_google_gemini3.1flashlite_none_1k":2,"genimage_1_img_google_gemini3.1flashlite_none_1K":2,"genimage_1_img_google_gemini3.1flash_none_1k":3,"genimage_1_img_google_gemini3.1flash_none_1K":3,"genimage_1_img_google_gemini3.1flash_none_2k":5,"genimage_1_img_google_gemini3.1flash_none_2K":5,"genimage_1_img_google_gemini3.1flash_none_4k":7,"genimage_1_img_google_gemini3.1flash_none_4K":7,"genimage_1_img_google_gemini3pro_enable_1k":6,"genimage_1_img_google_gemini3pro_enable_1K":6,"genimage_1_img_google_gemini3pro_enable_2k":6,"genimage_1_img_google_gemini3pro_enable_2K":6,"genimage_1_img_google_gemini3pro_enable_4k":12,"genimage_1_img_google_gemini3pro_enable_4K":12,"genimage_1_img_google_gemini3pro_none_1k":6,"genimage_1_img_google_gemini3pro_none_1K":6,"genimage_1_img_google_gemini3pro_none_2k":6,"genimage_1_img_google_gemini3pro_none_2K":6,"genimage_1_img_google_gemini3pro_none_4k":12,"genimage_1_img_google_gemini3pro_none_4K":12,"genimage_1_img_google_gemininanobanana2.1_enable_1k":3,"genimage_1_img_google_gemininanobanana2.1_enable_2k":4,"genimage_1_img_google_gemininanobanana2.1_enable_4k":8,"genimage_1_img_google_gemininanobanana2.1_none_1k":3,"genimage_1_img_google_gemininanobanana2.1_none_2k":4,"genimage_1_img_google_gemininanobanana2.1_none_4k":8,"genimage_1_img_kling_o1_enable":3,"genimage_1_img_kling_o1_enable_1k":3,"genimage_1_img_kling_o1_enable_1K":3,"genimage_1_img_kling_o1_enable_2k":3,"genimage_1_img_kling_o1_enable_2K":3,"genimage_1_img_kling_o1_enable_4k":5,"genimage_1_img_kling_o1_enable_4K":5,"genimage_1_img_kling_o1_none":3,"genimage_1_img_kling_o1_none_1k":3,"genimage_1_img_kling_o1_none_1K":3,"genimage_1_img_kling_o1_none_2k":3,"genimage_1_img_kling_o1_none_2K":3,"genimage_1_img_kling_o1_none_4k":5,"genimage_1_img_kling_o3_enable_1k":3,"genimage_1_img_kling_o3_enable_1K":3,"genimage_1_img_kling_o3_enable_2k":3,"genimage_1_img_kling_o3_enable_2K":3,"genimage_1_img_kling_o3_enable_4k":5,"genimage_1_img_kling_o3_enable_4K":5,"genimage_1_img_kling_o3_none_1k":3,"genimage_1_img_kling_o3_none_1K":3,"genimage_1_img_kling_o3_none_2k":3,"genimage_1_img_kling_o3_none_2K":3,"genimage_1_img_kling_o3_none_4k":5,"genimage_1_img_kling_o3_none_4K":5,"genimage_1_img_openai_gptimage1.5_enable":3,"genimage_1_img_openai_gptimage1.5_enable_1k":3,"genimage_1_img_openai_gptimage1.5_enable_1K":3,"genimage_1_img_openai_gptimage1.5_none":3,"genimage_1_img_openai_gptimage1.5_none_1k":3,"genimage_1_img_openai_gptimage1.5_none_1K":3,"genimage_1_img_openai_gptimage1_enable":2,"genimage_1_img_openai_gptimage1_enable_1k":2,"genimage_1_img_openai_gptimage1_enable_1K":2,"genimage_1_img_openai_gptimage1_none":2,"genimage_1_img_openai_gptimage1_none_1k":2,"genimage_1_img_openai_gptimage1_none_1K":2,"genimage_1_img_openai_gptimage2.5flare_enable_1k":3,"genimage_1_img_openai_gptimage2.5flare_enable_1K":3,"genimage_1_img_openai_gptimage2.5flare_enable_2k":6,"genimage_1_img_openai_gptimage2.5flare_enable_2K":6,"genimage_1_img_openai_gptimage2.5flare_none_1k":3,"genimage_1_img_openai_gptimage2.5flare_none_1K":3,"genimage_1_img_openai_gptimage2.5flare_none_2k":6,"genimage_1_img_openai_gptimage2.5flare_none_2K":6,"genimage_1_img_openai_gptimage2.5sunburst_enable_1k":3,"genimage_1_img_openai_gptimage2.5sunburst_enable_1K":3,"genimage_1_img_openai_gptimage2.5sunburst_enable_2k":6,"genimage_1_img_openai_gptimage2.5sunburst_enable_2K":6,"genimage_1_img_openai_gptimage2.5sunburst_none_1k":3,"genimage_1_img_openai_gptimage2.5sunburst_none_1K":3,"genimage_1_img_openai_gptimage2.5sunburst_none_2k":6,"genimage_1_img_openai_gptimage2.5sunburst_none_2K":6,"genimage_1_img_openai_gptimage2.6flare_enable_1k":3,"genimage_1_img_openai_gptimage2.6flare_enable_2k":6,"genimage_1_img_openai_gptimage2.6flare_none_1k":3,"genimage_1_img_openai_gptimage2.6flare_none_2k":6,"genimage_1_img_openai_gptimage2.6sunburst_enable_1k":3,"genimage_1_img_openai_gptimage2.6sunburst_enable_2k":6,"genimage_1_img_openai_gptimage2.6sunburst_none_1k":3,"genimage_1_img_openai_gptimage2.6sunburst_none_2k":6,"genimage_1_img_openai_gptimage2_enable_1k":3,"genimage_1_img_openai_gptimage2_enable_1K":3,"genimage_1_img_openai_gptimage2_enable_2k":6,"genimage_1_img_openai_gptimage2_enable_2K":6,"genimage_1_img_openai_gptimage2_none_1k":3,"genimage_1_img_openai_gptimage2_none_1K":3,"genimage_1_img_openai_gptimage2_none_2k":6,"genimage_1_img_openai_gptimage2_none_2K":6,"gen-aud_1000_char":2,"gen-video_10_sec_kling_pro_enable":50,"gen-video_10_sec_kling_pro_NONE":50,"genvideo_1_sec_bytedance_seedance2.0fast_enable_none_1080p":18,"genvideo_1_sec_bytedance_seedance2.0fast_none_none_1080p":18,"genvideo_1_sec_google_veo3.1fast_enable_1080p":9,"genvideo_1_sec_google_veo3.1fast_enable_4k":16,"genvideo_1_sec_google_veo3.1fast_enable_720p":7,"genvideo_1_sec_google_veo3.1fast_none_1080p":7,"genvideo_1_sec_google_veo3.1fast_none_4k":14,"genvideo_1_sec_google_veo3.1fast_none_720p":5,"genvideo_1_sec_google_veo3.1lite_enable_1080p":5,"genvideo_1_sec_google_veo3.1lite_enable_720p":3,"genvideo_1_sec_google_veo3.1lite_none_1080p":3,"genvideo_1_sec_google_veo3.1lite_none_720p":2,"genvideo_1_sec_google_veo3.1std_enable_1080p":18,"genvideo_1_sec_google_veo3.1std_enable_4k":30,"genvideo_1_sec_google_veo3.1std_enable_720p":18,"genvideo_1_sec_google_veo3.1std_none_1080p":10,"genvideo_1_sec_google_veo3.1std_none_4k":20,"genvideo_1_sec_google_veo3.1std_none_720p":10,"genvideo_1_sec_kling_2.5pro_enable_1080p":4,"genvideo_1_sec_kling_2.5pro_none_1080p":4,"genvideo_1_sec_kling_2.5std_enable_720p":2,"genvideo_1_sec_kling_2.5std_none_720p":2,"genvideo_1_sec_kling_2.6pro_enable_1080p":8,"genvideo_1_sec_kling_2.6pro_none_1080p":4,"genvideo_1_sec_kling_3.04k_enable_4k":14,"genvideo_1_sec_kling_3.04k_none_4k":14,"genvideo_1_sec_kling_3.0pro_enable_1080p":8,"genvideo_1_sec_kling_3.0pro_none_1080p":5,"genvideo_1_sec_kling_3.0std_enable_720p":6,"genvideo_1_sec_kling_3.0std_none_720p":4,"genvideo_1_sec_kling_o3pro_enable_enable_720p":6,"genvideo_1_sec_kling_o3pro_none_enable_720p":4,"genvideo_1_sec_kling_o3std_enable_none_1080p":8,"genvideo_1_sec_kling_o3std_none_none_1080p":5,"genvideo_1_sec_openai_sora2_enable_720p":6,"genvideo_1_sec_openai_sora2_none_720p":6,"genvideo_1_sec_openai_sora2pro_enable_1024p":22,"genvideo_1_sec_openai_sora2pro_enable_1080p":28,"genvideo_1_sec_openai_sora2pro_enable_720p":16,"genvideo_1_sec_openai_sora2pro_none_1024p":22,"genvideo_1_sec_openai_sora2pro_none_1080p":28,"genvideo_1_sec_openai_sora2pro_none_720p":16,"genvideo_1_sec_vidu_q2_enable_1080p":3,"genvideo_1_sec_vidu_q2_enable_540p":1,"genvideo_1_sec_vidu_q2_enable_720p":2,"genvideo_1_sec_vidu_q2_none_1080p":3,"genvideo_1_sec_vidu_q2_none_540p":1,"genvideo_1_sec_vidu_q2_none_720p":2,"genvideo_1_sec_vidu_q3pro_enable_1080p":6,"genvideo_1_sec_vidu_q3pro_enable_540p":3,"genvideo_1_sec_vidu_q3pro_enable_720p":5,"genvideo_1_sec_vidu_q3pro_none_1080p":6,"genvideo_1_sec_vidu_q3pro_none_540p":3,"genvideo_1_sec_vidu_q3pro_none_720p":5,"gen-video_4_sec_google_master_enable":90,"gen-video_4_sec_google_master_NONE":50,"gen-video_5_sec_kling_pro_enable":25,"gen-video_5_sec_kling_pro_NONE":25,"gen-video_8_sec_google_master_enable":180,"gen-video_8_sec_google_master_NONE":100,"genimage_1_img_google_gemini2.5flash_template":3,"genimage_1_img_openai_gptimage2.5sunburst_template":6,"gen-video_1_sec_cyberlink":4,"genvideo_60_sec":2,"gen-video_1_sec_select1":1,"gen-video_1_sec_select2":2,"gen-video_1_sec_select3":3,"gen-video_1_sec_select4":4,"genvideo_1_sec_byteplus_pro_hd_1080p_120fps":16,"genvideo_1_sec_byteplus_pro_hd_1080p_30fps":4,"genvideo_1_sec_byteplus_pro_hd_1080p_60fps":8,"genvideo_1_sec_byteplus_pro_hd_4k_120fps":48,"genvideo_1_sec_byteplus_pro_hd_4k_30fps":12,"genvideo_1_sec_byteplus_pro_hd_4k_60fps":24,"genvideo_1_sec_byteplus_pro_hd_720p_120fps":8,"genvideo_1_sec_byteplus_pro_hd_720p_30fps":2,"genvideo_1_sec_byteplus_pro_hd_720p_60fps":4,"genvideo_1_sec_byteplus_pro_natural_1080p_120fps":16,"genvideo_1_sec_byteplus_pro_natural_1080p_30fps":4,"genvideo_1_sec_byteplus_pro_natural_1080p_60fps":8,"genvideo_1_sec_byteplus_pro_natural_4k_120fps":48,"genvideo_1_sec_byteplus_pro_natural_4k_30fps":12,"genvideo_1_sec_byteplus_pro_natural_4k_60fps":24,"genvideo_1_sec_byteplus_pro_natural_720p_120fps":8,"genvideo_1_sec_byteplus_pro_natural_720p_30fps":2,"genvideo_1_sec_byteplus_pro_natural_720p_60fps":4,"genvideo_1_sec_byteplus_std_hd_1080p_120fps":2,"genvideo_1_sec_byteplus_std_hd_1080p_30fps":2,"genvideo_1_sec_byteplus_std_hd_1080p_60fps":2,"genvideo_1_sec_byteplus_std_hd_4k_120fps":8,"genvideo_1_sec_byteplus_std_hd_4k_30fps":3,"genvideo_1_sec_byteplus_std_hd_4k_60fps":6,"genvideo_1_sec_byteplus_std_hd_720p_120fps":1,"genvideo_1_sec_byteplus_std_hd_720p_30fps":1,"genvideo_1_sec_byteplus_std_hd_720p_60fps":1,"genvideo_1_sec_byteplus_std_natural_1080p_120fps":2,"genvideo_1_sec_byteplus_std_natural_1080p_30fps":2,"genvideo_1_sec_byteplus_std_natural_1080p_60fps":2,"genvideo_1_sec_byteplus_std_natural_4k_120fps":8,"genvideo_1_sec_byteplus_std_natural_4k_30fps":3,"genvideo_1_sec_byteplus_std_natural_4k_60fps":6,"genvideo_1_sec_byteplus_std_natural_720p_120fps":1,"genvideo_1_sec_byteplus_std_natural_720p_30fps":1,"genvideo_1_sec_byteplus_std_natural_720p_60fps":1,"genvideo_1_sec_alibaba_happyhorse1.0_enable_enable_1080p":18,"genvideo_1_sec_alibaba_happyhorse1.0_enable_enable_720p":11,"genvideo_1_sec_alibaba_happyhorse1.0_enable_none_1080p":18,"genvideo_1_sec_alibaba_happyhorse1.0_enable_none_720p":11,"genvideo_1_sec_alibaba_happyhorse1.0_none_enable_1080p":18,"genvideo_1_sec_alibaba_happyhorse1.0_none_enable_720p":11,"genvideo_1_sec_alibaba_happyhorse1.0_none_none_1080p":18,"genvideo_1_sec_alibaba_happyhorse1.0_none_none_720p":11,"genvideo_1_sec_alibaba_wan2.7_enable_enable_1080p":12,"genvideo_1_sec_alibaba_wan2.7_enable_enable_720p":8,"genvideo_1_sec_alibaba_wan2.7_enable_none_1080p":12,"genvideo_1_sec_alibaba_wan2.7_enable_none_720p":8,"genvideo_1_sec_alibaba_wan2.7_none_enable_1080p":12,"genvideo_1_sec_alibaba_wan2.7_none_enable_720p":8,"genvideo_1_sec_alibaba_wan2.7_none_none_1080p":12,"genvideo_1_sec_alibaba_wan2.7_none_none_720p":8,"genvideo_1_sec_alibaba_wan3.0_enable_enable_1080p":20,"genvideo_1_sec_alibaba_wan3.0_enable_enable_480p":5,"genvideo_1_sec_alibaba_wan3.0_enable_enable_720p":10,"genvideo_1_sec_alibaba_wan3.0_enable_none_1080p":20,"genvideo_1_sec_alibaba_wan3.0_enable_none_480p":5,"genvideo_1_sec_alibaba_wan3.0_enable_none_720p":10,"genvideo_1_sec_alibaba_wan3.0_none_enable_1080p":20,"genvideo_1_sec_alibaba_wan3.0_none_enable_480p":5,"genvideo_1_sec_alibaba_wan3.0_none_enable_720p":10,"genvideo_1_sec_alibaba_wan3.0_none_none_1080p":20,"genvideo_1_sec_alibaba_wan3.0_none_none_480p":5,"genvideo_1_sec_alibaba_wan3.0_none_none_720p":10,"genvideo_1_sec_blackforest_flux3_enable_enable_1080p":25,"genvideo_1_sec_blackforest_flux3_enable_enable_2k":30,"genvideo_1_sec_blackforest_flux3_enable_enable_4k":40,"genvideo_1_sec_blackforest_flux3_enable_enable_720p":20,"genvideo_1_sec_blackforest_flux3_enable_none_1080p":25,"genvideo_1_sec_blackforest_flux3_enable_none_2k":30,"genvideo_1_sec_blackforest_flux3_enable_none_4k":40,"genvideo_1_sec_blackforest_flux3_enable_none_720p":20,"genvideo_1_sec_blackforest_flux3_none_enable_1080p":25,"genvideo_1_sec_blackforest_flux3_none_enable_2k":30,"genvideo_1_sec_blackforest_flux3_none_enable_4k":40,"genvideo_1_sec_blackforest_flux3_none_enable_720p":20,"genvideo_1_sec_blackforest_flux3_none_none_1080p":25,"genvideo_1_sec_blackforest_flux3_none_none_2k":30,"genvideo_1_sec_blackforest_flux3_none_none_4k":40,"genvideo_1_sec_blackforest_flux3_none_none_720p":20,"genvideo_1_sec_bytedance_seedance2.0fast_enable_enable_1080p":18,"genvideo_1_sec_bytedance_seedance2.0fast_enable_enable_480p":4,"genvideo_1_sec_bytedance_seedance2.0fast_enable_enable_4k":32,"genvideo_1_sec_bytedance_seedance2.0fast_enable_enable_720p":8,"genvideo_1_sec_bytedance_seedance2.0fast_enable_none_480p":4,"genvideo_1_sec_bytedance_seedance2.0fast_enable_none_4k":32,"genvideo_1_sec_bytedance_seedance2.0fast_enable_none_720p":8,"genvideo_1_sec_bytedance_seedance2.0fast_none_enable_1080p":18,"genvideo_1_sec_bytedance_seedance2.0fast_none_enable_480p":4,"genvideo_1_sec_bytedance_seedance2.0fast_none_enable_4k":32,"genvideo_1_sec_bytedance_seedance2.0fast_none_enable_720p":8,"genvideo_1_sec_bytedance_seedance2.0fast_none_none_480p":4,"genvideo_1_sec_bytedance_seedance2.0fast_none_none_4k":32,"genvideo_1_sec_bytedance_seedance2.0fast_none_none_720p":8,"genvideo_1_sec_bytedance_seedance2.0mini_enable_enable_1080p":18,"genvideo_1_sec_bytedance_seedance2.0mini_enable_enable_480p":3,"genvideo_1_sec_bytedance_seedance2.0mini_enable_enable_4k":32,"genvideo_1_sec_bytedance_seedance2.0mini_enable_enable_720p":5,"genvideo_1_sec_bytedance_seedance2.0mini_enable_none_1080p":18,"genvideo_1_sec_bytedance_seedance2.0mini_enable_none_480p":3,"genvideo_1_sec_bytedance_seedance2.0mini_enable_none_4k":32,"genvideo_1_sec_bytedance_seedance2.0mini_enable_none_720p":5,"genvideo_1_sec_bytedance_seedance2.0mini_none_enable_1080p":18,"genvideo_1_sec_bytedance_seedance2.0mini_none_enable_480p":3,"genvideo_1_sec_bytedance_seedance2.0mini_none_enable_4k":32,"genvideo_1_sec_bytedance_seedance2.0mini_none_enable_720p":5,"genvideo_1_sec_bytedance_seedance2.0mini_none_none_1080p":18,"genvideo_1_sec_bytedance_seedance2.0mini_none_none_480p":3,"genvideo_1_sec_bytedance_seedance2.0mini_none_none_4k":32,"genvideo_1_sec_bytedance_seedance2.0mini_none_none_720p":5,"genvideo_1_sec_bytedance_seedance2.0std_enable_enable_1080p":20,"genvideo_1_sec_bytedance_seedance2.0std_enable_enable_480p":5,"genvideo_1_sec_bytedance_seedance2.0std_enable_enable_4k":40,"genvideo_1_sec_bytedance_seedance2.0std_enable_enable_720p":10,"genvideo_1_sec_bytedance_seedance2.0std_enable_none_1080p":20,"genvideo_1_sec_bytedance_seedance2.0std_enable_none_480p":5,"genvideo_1_sec_bytedance_seedance2.0std_enable_none_4k":40,"genvideo_1_sec_bytedance_seedance2.0std_enable_none_720p":10,"genvideo_1_sec_bytedance_seedance2.0std_none_enable_1080p":20,"genvideo_1_sec_bytedance_seedance2.0std_none_enable_480p":5,"genvideo_1_sec_bytedance_seedance2.0std_none_enable_4k":40,"genvideo_1_sec_bytedance_seedance2.0std_none_enable_720p":10,"genvideo_1_sec_bytedance_seedance2.0std_none_none_1080p":20,"genvideo_1_sec_bytedance_seedance2.0std_none_none_480p":5,"genvideo_1_sec_bytedance_seedance2.0std_none_none_4k":40,"genvideo_1_sec_bytedance_seedance2.0std_none_none_720p":10,"genvideo_1_sec_bytedance_seedance2.5std_enable_enable_1080p":30,"genvideo_1_sec_bytedance_seedance2.5std_enable_enable_480p":6,"genvideo_1_sec_bytedance_seedance2.5std_enable_none_1080p":30,"genvideo_1_sec_bytedance_seedance2.5std_enable_none_480p":6,"genvideo_1_sec_bytedance_seedance2.5std_none_enable_1080p":30,"genvideo_1_sec_bytedance_seedance2.5std_none_enable_480p":6,"genvideo_1_sec_bytedance_seedance2.5std_none_none_1080p":30,"genvideo_1_sec_bytedance_seedance2.5std_none_none_480p":6,"genvideo_1_sec_google_geminiomni1.1flash_enable_enable_1080p":8,"genvideo_1_sec_google_geminiomni1.1flash_enable_enable_360p":2,"genvideo_1_sec_google_geminiomni1.1flash_enable_enable_4k":15,"genvideo_1_sec_google_geminiomni1.1flash_enable_enable_720p":5,"genvideo_1_sec_google_geminiomni1.1flash_enable_none_1080p":8,"genvideo_1_sec_google_geminiomni1.1flash_enable_none_360p":2,"genvideo_1_sec_google_geminiomni1.1flash_enable_none_4k":15,"genvideo_1_sec_google_geminiomni1.1flash_enable_none_720p":5,"genvideo_1_sec_google_geminiomni1.2flash_enable_enable_1080p":7,"genvideo_1_sec_google_geminiomni1.2flash_enable_enable_360p":2,"genvideo_1_sec_google_geminiomni1.2flash_enable_enable_4k":14,"genvideo_1_sec_google_geminiomni1.2flash_enable_enable_720p":5,"genvideo_1_sec_google_geminiomni1.2flash_enable_none_1080p":7,"genvideo_1_sec_google_geminiomni1.2flash_enable_none_360p":2,"genvideo_1_sec_google_geminiomni1.2flash_enable_none_4k":14,"genvideo_1_sec_google_geminiomni1.2flash_enable_none_720p":5,"genvideo_1_sec_kling_4.0flash_enable_enable_720p":8,"genvideo_1_sec_kling_4.0flash_enable_none_720p":8,"genvideo_1_sec_kling_4.0std_enable_enable_1080p":16,"genvideo_1_sec_kling_4.0std_enable_enable_720p":11,"genvideo_1_sec_kling_4.0std_enable_none_1080p":16,"genvideo_1_sec_kling_4.0std_enable_none_720p":11,"genvideo_1_sec_kling_o3pro_enable_enable_1080p":5,"genvideo_1_sec_kling_o3pro_enable_enable_4K":12,"genvideo_1_sec_kling_o3pro_enable_none_1080p":5,"genvideo_1_sec_kling_o3pro_enable_none_4K":12,"genvideo_1_sec_kling_o3pro_none_enable_1080p":5,"genvideo_1_sec_kling_o3pro_none_enable_4K":12,"genvideo_1_sec_kling_o3pro_none_none_1080p":5,"genvideo_1_sec_kling_o3pro_none_none_4K":12,"genvideo_1_sec_kling_o3std_enable_enable_720p":4,"genvideo_1_sec_kling_o3std_enable_none_720p":4,"genvideo_1_sec_kling_o3std_none_enable_720p":4,"genvideo_1_sec_kling_o3std_none_none_720p":4,"genvideo_1_sec_minimax_minimaxh3_enable_enable_2k":15,"genvideo_1_sec_minimax_minimaxh3_enable_enable_768p":9,"genvideo_1_sec_minimax_minimaxh3_enable_none_2k":15,"genvideo_1_sec_minimax_minimaxh3_enable_none_768p":9,"genvideo_1_sec_minimax_minimaxh3max_enable_enable_480p":6,"genvideo_1_sec_minimax_minimaxh3max_enable_enable_768p":12,"genvideo_1_sec_minimax_minimaxh3max_enable_none_480p":6,"genvideo_1_sec_minimax_minimaxh3max_enable_none_768p":12,"genvideo_1_sec_minimax_minimaxh3max_none_enable_480p":6,"genvideo_1_sec_minimax_minimaxh3max_none_enable_768p":12,"genvideo_1_sec_minimax_minimaxh3max_none_none_480p":6,"genvideo_1_sec_minimax_minimaxh3max_none_none_768p":12,"genvideo_1_sec_minimax_minimaxh3_none_enable_2k":15,"genvideo_1_sec_minimax_minimaxh3_none_enable_768p":9,"genvideo_1_sec_minimax_minimaxh3_none_none_2k":15,"genvideo_1_sec_minimax_minimaxh3_none_none_768p":9,"genvideo_1_sec_motivai_pixverse6_enable_enable_360p":1,"genvideo_1_sec_motivai_pixverse6_enable_enable_540p":2,"genvideo_1_sec_motivai_pixverse6_enable_enable_720p":3,"genvideo_1_sec_motivai_pixverse6_enable_none_360p":1,"genvideo_1_sec_motivai_pixverse6_enable_none_540p":2,"genvideo_1_sec_motivai_pixverse6_enable_none_720p":3,"genvideo_1_sec_motivai_pixverse6_none_enable_360p":1,"genvideo_1_sec_motivai_pixverse6_none_enable_540p":2,"genvideo_1_sec_motivai_pixverse6_none_enable_720p":3,"genvideo_1_sec_motivai_pixverse6_none_none_360p":1,"genvideo_1_sec_motivai_pixverse6_none_none_540p":2,"genvideo_1_sec_motivai_pixverse6_none_none_720p":3,"genaudio_1_profile":20,"genaudio_1_profile_elevenlabs_eleventtvv3":10,"genaudio_1_profile_google_gemini3.1flashpreview":10,"gen-video_1_sec_cyberlink_custom_mix":3,"gen-video_1_sec_cyberlink_custom_move":3}"""
+)
+
+
+def resolve_video_action_and_credit(
+    model_key: str,
+    effect_mode: str = "TextToVideo",
+    resolution: str = "720p",
+    sound: str = "none",
+    frame_mode: str = "single"
+):
+    """
+    Verilen model, efekt modu, cozunurluk, ses ve frame moduna gore dogru action_id_str ve credit_cost dondurur.
+    """
+    model_data = VIDEO_MODELS_CONFIG.get(model_key, VIDEO_MODELS_CONFIG["seedance_2_0_fast"])
+    action_id_sound = {"vendor": "enable", "none": "none", "auto": "enable", "on": "enable", "off": "none"}.get(str(sound).lower(), sound)
+    if model_key == "kling_4_0" or model_data.get("always_sound_enable"):
+        action_id_sound = "enable"
+
+    if effect_mode == "ImageToVideo":
+        overrides = model_data.get("action_id_i2v_overrides", {})
+        if resolution in overrides:
+            action_id_str = overrides[resolution].format(sound=action_id_sound, resolution=resolution, frame_mode=frame_mode)
+        elif "action_id_i2v" in model_data:
+            action_id_str = model_data["action_id_i2v"].format(sound=action_id_sound, resolution=resolution, frame_mode=frame_mode)
+        else:
+            overrides_t2v = model_data.get("action_id_overrides", {})
+            if resolution in overrides_t2v:
+                action_id_str = overrides_t2v[resolution].format(sound=action_id_sound, resolution=resolution)
+            else:
+                action_id_str = model_data["action_id"].format(sound=action_id_sound, resolution=resolution)
+    else:
+        overrides = model_data.get("action_id_overrides", {})
+        if resolution in overrides:
+            action_id_str = overrides[resolution].format(sound=action_id_sound, resolution=resolution)
+        else:
+            action_id_str = model_data["action_id"].format(sound=action_id_sound, resolution=resolution)
+
+    credit_cost = None
+    credit_map = model_data.get("credit_map")
+    if credit_map:
+        sound_key = str(sound).lower()
+        alt_sound = {"on": "vendor", "auto": "vendor", "enable": "vendor", "off": "none"}.get(sound_key, sound_key)
+        for s_candidate in (sound, sound_key, alt_sound):
+            credit_cost = credit_map.get((effect_mode, s_candidate, frame_mode, resolution))
+            if credit_cost is None:
+                credit_cost = credit_map.get((effect_mode, s_candidate, resolution))
+            if credit_cost is None:
+                credit_cost = credit_map.get((s_candidate, resolution))
+            if credit_cost is not None:
+                break
+    if credit_cost is None and action_id_str in CYBERLINK_ACTION_CREDITS:
+        credit_cost = CYBERLINK_ACTION_CREDITS[action_id_str]
+    if credit_cost is None:
+        credit_cost = model_data.get("credit", 3)
+
+    return action_id_str, credit_cost
+
+
+def get_model_duration_config(model_key: str) -> dict:
+    """
+    Modelin sure yapilandirmasini dondurur.
+    Ornek: {'type': 'continuous', 'min': 4, 'max': 30, 'step': 1, 'default': 5}
+    veya: {'type': 'discrete', 'options': [4, 6, 8], 'default': 4}
+    """
+    model_data = VIDEO_MODELS_CONFIG.get(model_key, {})
+    cfg = model_data.get("duration_config")
+    if cfg:
+        return cfg
+    durations = model_data.get("supported_durations", [5])
+    return {
+        "type": "discrete",
+        "options": durations,
+        "default": durations[0] if durations else 5
+    }
+
+
+def validate_model_duration(model_key: str, duration: int) -> bool:
+    """
+    Verilen surenin model tarafindan desteklenip desteklenmedigini dogrular.
+    """
+    cfg = get_model_duration_config(model_key)
+    if cfg.get("type") == "continuous":
+        step = cfg.get("step", 1)
+        min_v = cfg.get("min", 1)
+        max_v = cfg.get("max", 30)
+        return min_v <= duration <= max_v and ((duration - min_v) % step == 0)
+    else:
+        return duration in cfg.get("options", [])
+
+
+def resolve_image_action_and_credit(
+    model_key: str,
+    resolution: str = "1K",
+    has_reference: bool = False,
+    batch_size: int = 1
+):
+    """
+    Verilen resim modeli, cozunurluk, referans durumu ve batch size'a gore (feature_id, action_id, unit_credit, total_credit) dondurur.
+    """
+    model_data = IMAGE_MODELS_CONFIG.get(model_key, IMAGE_MODELS_CONFIG["gpt_image_2_5_sunburst"])
+    is_style_ref = model_data.get("effect_type") == "TtiStyleRef"
+    if is_style_ref:
+        feature_id = "TtiStyleRef"
+        action_id = f"gen_{batch_size}_img"
+        unit_credit = 1
+        total_credit = 1 * batch_size
+    else:
+        feature_id = "TextToImage"
+        mode_key = "enable" if (has_reference and model_data.get("ref_img_limit", 0) > 0) else "none"
+        prefix = model_data.get("actionId_prefix", "genimage")
+        res_suffix = resolution.lower() if ("alibaba_qwen" in prefix or "nanobanana2.1" in prefix or "kling_o1" in prefix or "gptimage2.6" in prefix) else resolution
+        action_id = f"{prefix}_{mode_key}_{res_suffix}"
+
+        if action_id in CYBERLINK_ACTION_CREDITS:
+            unit_credit = CYBERLINK_ACTION_CREDITS[action_id]
+        else:
+            credits_dict = model_data.get("credits", {}).get(mode_key, {})
+            unit_credit = credits_dict.get(resolution, 2)
+        total_credit = unit_credit * batch_size
+
+    return feature_id, action_id, unit_credit, total_credit
+
+
+
+
 def generate_ai_image_service(
     member_token: str,
     user_prompt: str = "a majestic fantasy landscape, digital art, highly detailed 8k",
@@ -974,17 +2510,12 @@ def generate_ai_image_service(
     except ValueError:
         b_size = 1
 
-    if is_style_ref:
-        feature_id_val = "TtiStyleRef"
-        action_id_val = f"gen_{b_size}_img"
-        total_credit_cost = 1 * b_size
-    else:
-        feature_id_val = "TextToImage"
-        mode_key = "enable" if has_reference else "none"
-        credit_cost = model_data["credits"][mode_key][resolution]
-        total_credit_cost = credit_cost * b_size
-        action_id_val = f"{model_data['actionId_prefix']}_{mode_key}_{resolution}"
-
+    feature_id_val, action_id_val, unit_credit_cost, total_credit_cost = resolve_image_action_and_credit(
+        model_key=model_key,
+        resolution=resolution,
+        has_reference=has_reference,
+        batch_size=b_size
+    )
     sync_feature_credit(feature_id=feature_id_val, action_id=action_id_val, credit=total_credit_cost)
     rsa_pub_key = get_myedit_rsa_public_key()
     sub_token = get_subscription_token(member_token)
@@ -996,7 +2527,7 @@ def generate_ai_image_service(
                 loaded_images_bytes.append(f.read())
 
     version_val = "4" if ("flux" in model_key or model_key == "z_image") else "5"
-    if (version_val == "5" or is_style_ref) and not loaded_images_bytes:
+    if is_style_ref and not loaded_images_bytes:
         from PIL import Image
         import io
         img = Image.new('RGB', (512, 512), color=(120, 160, 220))
@@ -1152,7 +2683,7 @@ def generate_ai_image_service(
 
         if "flux" not in model_key:
             form_data_apply["resolution"] = resolution
-        if has_reference or "flux" not in model_key:
+        if has_reference:
             form_data_apply["sources"] = sources_str
         if "flux" in model_key:
             form_data_apply["need_translate"] = "true"
@@ -1174,7 +2705,7 @@ def generate_ai_image_service(
     polling = apply_json.get("polling", {})
     delay = polling.get("delay", 5)
 
-    max_attempts = 120
+    max_attempts = 360
     decrypted_files = []
     for i in range(max_attempts):
         time.sleep(delay)
@@ -1222,13 +2753,14 @@ def generate_ai_image_service(
 
     return {"status": "Timeout", "reference_urls": uploaded_reference_urls}
 
+
 def generate_ai_video_service(
     member_token: str,
     user_prompt: str = "a cute astronaut cat floating in space station, cinematic lighting",
-    model_key: str = "VEO_3_1",
+    model_key: str = "sora_2_std",
     aspect_ratio: str = "16:9",
-    resolution: str = "1080p",
-    processing_duration: int = 4,
+    resolution: str = "720p",
+    processing_duration: int = 8,
     sound: str = "none",
     effect_mode: str = "TextToVideo",
     source_image_path: str = None,
@@ -1240,7 +2772,7 @@ def generate_ai_video_service(
     task_id: str = None,
 ):
     actual_model_key = VIDEO_MODEL_MAPPING.get(model_key, model_key)
-    model_data = VIDEO_MODELS_CONFIG.get(actual_model_key, VIDEO_MODELS_CONFIG.get("veo_3_1_lite"))
+    model_data = VIDEO_MODELS_CONFIG.get(actual_model_key, VIDEO_MODELS_CONFIG.get("sora_2_std"))
     if isinstance(model_data["model"], dict):
         model_name_str = model_data["model"].get(effect_mode, list(model_data["model"].values())[0])
     else:
@@ -1294,7 +2826,9 @@ def generate_ai_video_service(
             h_val = 720
             if resolution == "480p": h_val = 480
             elif resolution == "540p": h_val = 540
+            elif resolution == "768p": h_val = 768
             elif resolution == "1080p": h_val = 1080
+            elif resolution == "2k": h_val = 1440
             elif resolution == "4k": h_val = 2160
             
             if ar_w == 16 and ar_h == 9:
@@ -1343,40 +2877,16 @@ def generate_ai_video_service(
                 except Exception:
                     pass
 
-    action_id_sound = {"vendor": "enable", "none": "none", "auto": "enable"}.get(sound, sound)
-    if effect_mode == "ImageToVideo":
-        overrides = model_data.get("action_id_i2v_overrides", {})
-        if resolution in overrides:
-            action_id_str = overrides[resolution].format(sound=action_id_sound, resolution=resolution, frame_mode=frame_mode)
-        elif "action_id_i2v" in model_data:
-            action_id_str = model_data["action_id_i2v"].format(sound=action_id_sound, resolution=resolution, frame_mode=frame_mode)
-        else:
-            overrides_t2v = model_data.get("action_id_overrides", {})
-            if resolution in overrides_t2v:
-                action_id_str = overrides_t2v[resolution].format(sound=action_id_sound, resolution=resolution)
-            else:
-                action_id_str = model_data["action_id"].format(sound=action_id_sound, resolution=resolution)
-    else:
-        overrides = model_data.get("action_id_overrides", {})
-        if resolution in overrides:
-            action_id_str = overrides[resolution].format(sound=action_id_sound, resolution=resolution)
-        else:
-            action_id_str = model_data["action_id"].format(sound=action_id_sound, resolution=resolution)
-            
-    credit_map = model_data.get("credit_map")
-    if credit_map:
-        credit_cost = credit_map.get((effect_mode, sound, frame_mode, resolution))
-        if credit_cost is None:
-            credit_cost = credit_map.get((effect_mode, sound, resolution))
-        if credit_cost is None:
-            credit_cost = credit_map.get((sound, resolution))
-        if credit_cost is None:
-            credit_cost = model_data.get("credit", 3)
-    else:
-        credit_cost = model_data.get("credit", 3)
+    action_id_str, credit_cost = resolve_video_action_and_credit(
+        model_key=actual_model_key,
+        effect_mode=effect_mode,
+        resolution=resolution,
+        sound=sound,
+        frame_mode=frame_mode
+    )
 
     get_member_remaining_credits(member_token)
-    sync_feature_credit(feature_id=effect_mode, action_id=action_id_str, credit=credit_cost)
+    sync_feature_credit(feature_id=effect_mode, action_id=action_id_str, credit=credit_cost * processing_duration)
 
     rsa_pub_key = get_myedit_rsa_public_key()
     sub_token = get_subscription_token(member_token)
@@ -1497,12 +3007,17 @@ def generate_ai_video_service(
             img_w, img_h = get_image_dimensions(prepared_media[0]["path"])
             image_file_size = os.path.getsize(prepared_media[0]["path"])
 
-            if vendor_str in ["Alibaba", "Pixverse", "BytePlus"]:
+            if vendor_str in ["Alibaba", "Pixverse", "BytePlus", "Flux", "Hailuo"]:
                 form_data_apply["width"] = str(img_w)
                 form_data_apply["height"] = str(img_h)
-                if vendor_str == "Alibaba":
+                if vendor_str in ["Alibaba", "Hailuo"]:
                     form_data_apply["aspect_ratio"] = aspect_ratio
                     form_data_apply["resolution"] = resolution.upper()
+                    if model_mode:
+                        form_data_apply["mode"] = model_mode
+                elif vendor_str == "BytePlus" and "2.5" in str(model_name_str):
+                    form_data_apply["aspect_ratio"] = "adaptive"
+                    form_data_apply["resolution"] = resolution
                     if model_mode:
                         form_data_apply["mode"] = model_mode
                 else:
@@ -1582,7 +3097,7 @@ def generate_ai_video_service(
     polling = apply_json.get("polling", {})
     delay = polling.get("delay", 5)
 
-    max_attempts = 120
+    max_attempts = 360
     decrypted_files = []
     for i in range(max_attempts):
         time.sleep(delay)
@@ -1675,14 +3190,116 @@ def generate_ai_video_service(
     return {"status": "Timeout", "reference_urls": uploaded_reference_urls}
 
 # ==============================================================================
-# service.py ACCOUNT CACHE & REUSE SYSTEM
+# service-frontier-beklemeli.py ACCOUNT CACHE & REUSE SYSTEM (CONFIGURABLE)
 # ==============================================================================
+
+ACCOUNT_CONFIG = {
+    # İki yeni hesap açılışı arasındaki minimum bekleme süresi (sn) [2 dakika]:
+    "account_creation_interval_sec": 60,
+
+    # İki görev gönderimi arasındaki minimum bekleme süresi (sn) [1 dakika]:
+    "task_interval_sec": 60,
+
+    # Yeni hesap açma başarısız olursa maksimum deneme sayısı:
+    "max_create_retries": 3,
+
+    # Başarısız hesap açma denemeleri arasındaki bekleme süresi (sn) [1 dakika]:
+    "create_retry_delay_sec": 60,
+
+    # Hata durumlarında (403 kredi bitti, 401 token, DB login) YENİ HESAP AÇMAYA geçmeden önceki bekleme süresi (sn) [1 dakika]:
+    "error_rotation_delay_sec": 60,
+}
 
 ACTIVE_ACCOUNTS = {} # {api_key_id: {"email": email, "password": password, "member_token": token, "timestamp": time.time()}}
 ACCOUNT_LOCK = threading.Lock()
 
+# Her API anahtari icin hesap acma surecini kilitleyen mekanizma
+ACCOUNT_CREATION_LOCKS = {}
+CREATION_LOCK_MUTEX = threading.Lock()
+
+LAST_ACCOUNT_CREATION_TIME = {} # {api_key_id: timestamp}
+ACCOUNT_TIME_LOCK = threading.Lock()
+
+LAST_TASK_DISPATCH_TIME = {} # {api_key_id: timestamp}
+TASK_DISPATCH_LOCKS = {} # {api_key_id: threading.Lock()}
+TASK_LOCK_MUTEX = threading.Lock()
+
+def get_task_dispatch_lock(api_key_id):
+    """Her api_key_id icin ozel bir gorev gonderim sirasi kilidi doner."""
+    with TASK_LOCK_MUTEX:
+        if api_key_id not in TASK_DISPATCH_LOCKS:
+            TASK_DISPATCH_LOCKS[api_key_id] = threading.Lock()
+        return TASK_DISPATCH_LOCKS[api_key_id]
+
+LAST_ERROR_TIME = {} # {api_key_id: timestamp}
+ERROR_TIME_LOCK = threading.Lock()
+
+def record_error_rotation_time(api_key_id):
+    """Hata zamanını kaydeder."""
+    with ERROR_TIME_LOCK:
+        LAST_ERROR_TIME[api_key_id] = time.time()
+
+def wait_for_error_rotation_delay(api_key_id):
+    """Hata durumunda yeni hesap açmaya geçmeden önce en az error_rotation_delay_sec (60s) bekleme sağlar."""
+    interval = ACCOUNT_CONFIG.get("error_rotation_delay_sec", 60)
+    if interval <= 0:
+        return
+    with ERROR_TIME_LOCK:
+        last_time = LAST_ERROR_TIME.get(api_key_id, 0)
+        elapsed = time.time() - last_time
+        wait_sec = interval - elapsed if elapsed < interval else 0
+    if wait_sec > 0:
+        print(f"[ACCOUNT] Hata sonrası yeni hesap açılışı bekleme kuralı ({interval}s). {wait_sec:.1f} saniye bekleniyor...")
+        time.sleep(wait_sec)
+
+def wait_for_account_creation_interval(api_key_id):
+    """İki yeni hesap açılışı arasında en az account_creation_interval_sec (120s) bekleme sağlar (kilit dışı uyur)."""
+    interval = ACCOUNT_CONFIG.get("account_creation_interval_sec", 120)
+    if interval <= 0:
+        return
+    with ACCOUNT_TIME_LOCK:
+        last_time = LAST_ACCOUNT_CREATION_TIME.get(api_key_id, 0)
+        elapsed = time.time() - last_time
+        wait_sec = interval - elapsed if elapsed < interval else 0
+    if wait_sec > 0:
+        print(f"[ACCOUNT] İki hesap açılışı arası bekleme kuralı ({interval}s). {wait_sec:.1f} saniye bekleniyor...")
+        time.sleep(wait_sec)
+
+def record_account_creation_time(api_key_id):
+    """Başarılı hesap açılış zamanını kaydeder."""
+    with ACCOUNT_TIME_LOCK:
+        LAST_ACCOUNT_CREATION_TIME[api_key_id] = time.time()
+
+def wait_for_task_interval(api_key_id):
+    """İki görev gönderimi arasında en az task_interval_sec bekleme sağlar.
+    Aynı API anahtarına ait paralel görevlerin aynı anda MyEdit'e vurmasını engellemek için
+    görev kilidi (task_dispatch_lock) ile sıraya sokar.
+    """
+    interval = ACCOUNT_CONFIG.get("task_interval_sec", 60)
+    if interval <= 0:
+        return
+
+    task_lock = get_task_dispatch_lock(api_key_id)
+    with task_lock:
+        last_time = LAST_TASK_DISPATCH_TIME.get(api_key_id, 0)
+        elapsed = time.time() - last_time
+        wait_sec = interval - elapsed if elapsed < interval else 0
+        if wait_sec > 0:
+            print(f"[TASK] Görevler arası bekleme kuralı ({interval}s). {wait_sec:.1f} saniye bekleniyor...")
+            time.sleep(wait_sec)
+        LAST_TASK_DISPATCH_TIME[api_key_id] = time.time()
+
+
+def get_creation_lock(api_key_id):
+    """Her api_key_id icin ozel bir hesap acma kilidi doner."""
+    with CREATION_LOCK_MUTEX:
+        if api_key_id not in ACCOUNT_CREATION_LOCKS:
+            ACCOUNT_CREATION_LOCKS[api_key_id] = threading.Lock()
+        return ACCOUNT_CREATION_LOCKS[api_key_id]
+
 def mark_account_exhausted(api_key_id, email):
     """Marks an account as used=1 (credits exhausted) in the database and removes it from active cache."""
+    record_error_rotation_time(api_key_id)
     with ACCOUNT_LOCK:
         if api_key_id in ACTIVE_ACCOUNTS and ACTIVE_ACCOUNTS[api_key_id].get("email") == email:
             del ACTIVE_ACCOUNTS[api_key_id]
@@ -1748,7 +3365,9 @@ def create_myedit_account(api_key_id):
 
         return member_token, email
     except Exception as e:
+        import traceback
         print(f"[-] Account creation exception: {e}")
+        traceback.print_exc()
         return None, None
 
 def create_myedit_account_wrapper(api_key_id):
@@ -1780,12 +3399,12 @@ def get_or_create_active_account(api_key_id, task_id=None, force_new=False):
     # 2. Check if DB has the most recently created valid account (ORDER BY id DESC)
     if not force_new:
         try:
-            query = 'SELECT email, password FROM accounts WHERE api_key_id = %s ORDER BY id DESC LIMIT 1' if db.DB_TYPE == 'postgresql' else 'SELECT email, password FROM accounts WHERE api_key_id = ? ORDER BY id DESC LIMIT 1'
+            query = 'SELECT email, password FROM accounts WHERE api_key_id = %s AND used = 0 ORDER BY id DESC LIMIT 1' if db.DB_TYPE == 'postgresql' else 'SELECT email, password FROM accounts WHERE api_key_id = ? AND used = 0 ORDER BY id DESC LIMIT 1'
             db_acc = db._execute_query(query, (api_key_id,), fetch_one=True)
             if db_acc and db_acc.get("email") and db_acc.get("password"):
                 email = db_acc["email"]
                 password = db_acc["password"]
-                print(f"[ACCOUNT] Found latest account in DB: {email}. Attempting login...")
+                print(f"[ACCOUNT] Found valid account in DB: {email}. Attempting login...")
                 login_res = login(email, password)
                 if login_res.get("status") == "SUCCESS" and "info" in login_res:
                     member_token = login_res["info"].get("memberToken")
@@ -1808,120 +3427,203 @@ def get_or_create_active_account(api_key_id, task_id=None, force_new=False):
                                 pass
                         return member_token, acc_data
                 else:
-                    print(f"[ACCOUNT] Login failed for DB account ({email}). Registering a fresh new account...")
+                    print(f"[ACCOUNT] Login failed for DB account ({email}). Marking used=1...")
+                    record_error_rotation_time(api_key_id)
+                    try:
+                        if db.DB_TYPE == 'postgresql':
+                            db._execute_query('UPDATE accounts SET used = 1 WHERE api_key_id = %s AND email = %s', (api_key_id, email))
+                        else:
+                            db._execute_query('UPDATE accounts SET used = 1 WHERE api_key_id = ? AND email = ?', (api_key_id, email))
+                    except Exception:
+                        pass
         except Exception as e:
             print(f"[ACCOUNT] Error retrieving DB account: {e}")
 
-    # 3. Create a fresh account via temp-mail
-    for attempt in range(5):
-        print(f"[ACCOUNT] Registering new account for api_key_id={api_key_id} (attempt {attempt+1}/5)...")
-        member_token, email = create_myedit_account_wrapper(api_key_id)
-        if member_token and email:
-            password = "CyberLink123!"
-            acc_data = {
-                "email": email,
-                "password": password,
-                "member_token": member_token,
-                "timestamp": time.time()
-            }
-            with ACCOUNT_LOCK:
-                ACTIVE_ACCOUNTS[api_key_id] = acc_data
+    # 3. Create a fresh account via temp-mail (kilitli ve beklemeli)
+    creation_lock = get_creation_lock(api_key_id)
+    with creation_lock:
+        # DOUBLE-CHECK: Bekleyen diger istekler icin kontrol
+        is_waiting_request = False
+        acc = None
+        with ACCOUNT_LOCK:
+            if api_key_id in ACTIVE_ACCOUNTS:
+                candidate = ACTIVE_ACCOUNTS[api_key_id]
+                if candidate.get("member_token") and candidate.get("email"):
+                    acc = candidate
+                    is_waiting_request = True
+
+        # Sırada bekleyen istek uyandığında hazır hesabı devralır (görevler arası bekleme wait_for_task_interval ile yönetilir)
+        if is_waiting_request and acc:
+            print(f"[ACCOUNT] Sırada bekleyen istek uyandı. Aktif hesap devralınıyor: {acc['email']}")
             if task_id:
                 try:
                     if db.DB_TYPE == 'postgresql':
-                        db._execute_query('UPDATE tasks SET account_email = %s WHERE task_id = %s', (email, task_id))
+                        db._execute_query('UPDATE tasks SET account_email = %s WHERE task_id = %s', (acc['email'], task_id))
                     else:
-                        db._execute_query('UPDATE tasks SET account_email = ? WHERE task_id = ?', (email, task_id))
+                        db._execute_query('UPDATE tasks SET account_email = ? WHERE task_id = ?', (acc['email'], task_id))
                 except Exception:
                     pass
-            return member_token, acc_data
-        time.sleep(2)
+            return acc["member_token"], acc
+
+        # Hata sonrası yeni hesap açılışı öncesi bekleme kuralı (60s)
+        wait_for_error_rotation_delay(api_key_id)
+
+        # İki YENİ hesap açılışı arasında en az account_creation_interval_sec (120s) bekleme kuralı
+        wait_for_account_creation_interval(api_key_id)
+
+        # Sadece sırada 1. olan istek temp-mail ile yeni hesap açar (3 deneme, 1'er dk ara)
+        max_retries = ACCOUNT_CONFIG.get("max_create_retries", 3)
+        retry_delay = ACCOUNT_CONFIG.get("create_retry_delay_sec", 60)
+        for attempt in range(max_retries):
+            print(f"[ACCOUNT] Registering new account for api_key_id={api_key_id} (attempt {attempt+1}/{max_retries})...")
+            member_token, email = create_myedit_account_wrapper(api_key_id)
+            if member_token and email:
+                record_account_creation_time(api_key_id)
+                password = "CyberLink123!"
+                acc_data = {
+                    "email": email,
+                    "password": password,
+                    "member_token": member_token,
+                    "timestamp": time.time()
+                }
+                with ACCOUNT_LOCK:
+                    ACTIVE_ACCOUNTS[api_key_id] = acc_data
+                if task_id:
+                    try:
+                        if db.DB_TYPE == 'postgresql':
+                            db._execute_query('UPDATE tasks SET account_email = %s WHERE task_id = %s', (email, task_id))
+                        else:
+                            db._execute_query('UPDATE tasks SET account_email = ? WHERE task_id = ?', (email, task_id))
+                    except Exception:
+                        pass
+                return member_token, acc_data
+            if attempt < max_retries - 1:
+                print(f"[ACCOUNT] Registration attempt {attempt+1} failed. Waiting {retry_delay}s before retry...")
+                time.sleep(retry_delay)
 
     return None, None
 
-def deduct_api_key_quota(api_key_id, task_id=None):
-    """Deducts 1 account/quota from the API key's available accounts upon successful task completion.
+def deduct_api_key_quota(api_key_id, task_id=None, amount=1):
+    """Deducts `amount` (default 1) accounts/quotas from the API key's available accounts upon successful task completion.
     Prioritizes accounts other than the currently active working account so the active account remains intact in DB.
     Even if the active account's DB row is consumed, its in-memory session (ACTIVE_ACCOUNTS) stays fully operational.
     """
     try:
+        if amount is None or amount <= 0:
+            amount = 1
+
         active_acc = ACTIVE_ACCOUNTS.get(api_key_id)
         active_email = active_acc.get("email") if active_acc else None
 
         conn = db.get_connection()
         cursor = conn.cursor()
-        consumed_email = None
+        consumed_emails = []
 
         if db.DB_TYPE == 'postgresql':
-            # 1. Önce aktif çalışan hesap DIŞINDAKİ boş bir hesabı düş
+            # 1. Önce aktif çalışan hesap DIŞINDAKİ boş hesapları seç
             if active_email:
                 cursor.execute(
-                    'SELECT email FROM accounts WHERE api_key_id = %s AND used = 0 AND email != %s LIMIT 1',
-                    (api_key_id, active_email)
+                    'SELECT email FROM accounts WHERE api_key_id = %s AND used = 0 AND email != %s LIMIT %s',
+                    (api_key_id, active_email, amount)
                 )
-                row = cursor.fetchone()
-                if row:
-                    consumed_email = row['email'] if isinstance(row, dict) else row[0]
+                rows = cursor.fetchall()
+                for row in rows:
+                    email_val = row['email'] if isinstance(row, dict) else row[0]
+                    consumed_emails.append(email_val)
             
-            # 2. Eğer başka hesap yoksa (sadece aktif hesap kalmışsa) onu düş
-            if not consumed_email:
+            # 2. Eğer daha fazla kota gerekiyorsa (aktif hesap dahil)
+            remaining_needed = amount - len(consumed_emails)
+            if remaining_needed > 0:
                 cursor.execute(
-                    'SELECT email FROM accounts WHERE api_key_id = %s AND used = 0 LIMIT 1',
-                    (api_key_id,)
+                    'SELECT email FROM accounts WHERE api_key_id = %s AND used = 0 LIMIT %s',
+                    (api_key_id, remaining_needed)
                 )
-                row = cursor.fetchone()
-                if row:
-                    consumed_email = row['email'] if isinstance(row, dict) else row[0]
+                rows = cursor.fetchall()
+                for row in rows:
+                    email_val = row['email'] if isinstance(row, dict) else row[0]
+                    if email_val not in consumed_emails:
+                        consumed_emails.append(email_val)
 
-            if consumed_email:
+            if consumed_emails:
                 cursor.execute(
-                    'UPDATE accounts SET used = 1 WHERE api_key_id = %s AND email = %s',
-                    (api_key_id, consumed_email)
+                    'UPDATE accounts SET used = 1 WHERE api_key_id = %s AND email = ANY(%s)',
+                    (api_key_id, consumed_emails)
                 )
                 if task_id:
                     cursor.execute(
                         'UPDATE tasks SET account_email = %s WHERE task_id = %s',
-                        (consumed_email, task_id)
+                        (consumed_emails[0], task_id)
                     )
                 conn.commit()
-                print(f"[QUOTA] Successfully deducted 1 quota ({consumed_email}) for task {task_id}.")
+                print(f"[QUOTA] Successfully deducted {len(consumed_emails)} quota units (requested {amount}) for task {task_id}.")
         else:
             # SQLite versiyonu
             if active_email:
                 cursor.execute(
-                    'SELECT email FROM accounts WHERE api_key_id = ? AND used = 0 AND email != ? LIMIT 1',
-                    (api_key_id, active_email)
+                    'SELECT email FROM accounts WHERE api_key_id = ? AND used = 0 AND email != ? LIMIT ?',
+                    (api_key_id, active_email, amount)
                 )
-                row = cursor.fetchone()
-                if row:
-                    consumed_email = row['email'] if isinstance(row, dict) else row[0]
+                rows = cursor.fetchall()
+                for row in rows:
+                    email_val = row['email'] if isinstance(row, dict) else row[0]
+                    consumed_emails.append(email_val)
 
-            if not consumed_email:
+            remaining_needed = amount - len(consumed_emails)
+            if remaining_needed > 0:
                 cursor.execute(
-                    'SELECT email FROM accounts WHERE api_key_id = ? AND used = 0 LIMIT 1',
-                    (api_key_id,)
+                    'SELECT email FROM accounts WHERE api_key_id = ? AND used = 0 LIMIT ?',
+                    (api_key_id, remaining_needed)
                 )
-                row = cursor.fetchone()
-                if row:
-                    consumed_email = row['email'] if isinstance(row, dict) else row[0]
+                rows = cursor.fetchall()
+                for row in rows:
+                    email_val = row['email'] if isinstance(row, dict) else row[0]
+                    if email_val not in consumed_emails:
+                        consumed_emails.append(email_val)
 
-            if consumed_email:
+            if consumed_emails:
+                placeholders = ','.join(['?'] * len(consumed_emails))
                 cursor.execute(
-                    'UPDATE accounts SET used = 1 WHERE api_key_id = ? AND email = ?',
-                    (api_key_id, consumed_email)
+                    f'UPDATE accounts SET used = 1 WHERE api_key_id = ? AND email IN ({placeholders})',
+                    [api_key_id] + consumed_emails
                 )
                 if task_id:
                     cursor.execute(
                         'UPDATE tasks SET account_email = ? WHERE task_id = ?',
-                        (consumed_email, task_id)
+                        (consumed_emails[0], task_id)
                     )
                 conn.commit()
-                print(f"[QUOTA] Successfully deducted 1 quota ({consumed_email}) for task {task_id}.")
+                print(f"[QUOTA] Successfully deducted {len(consumed_emails)} quota units (requested {amount}) for task {task_id}.")
         conn.close()
-        return consumed_email
+        return consumed_emails
     except Exception as e:
         print(f"[QUOTA] Error deducting quota: {e}")
         return None
+
+def refund_api_key_quota(api_key_id, consumed_emails, task_id=None):
+    """Refunds previously deducted accounts/quotas back to used = 0 upon task failure/error.
+    Ensures that if a task fails, quota is immediately restored.
+    """
+    if not consumed_emails:
+        return
+    try:
+        conn = db.get_connection()
+        cursor = conn.cursor()
+        if db.DB_TYPE == 'postgresql':
+            cursor.execute(
+                'UPDATE accounts SET used = 0 WHERE api_key_id = %s AND email = ANY(%s)',
+                (api_key_id, consumed_emails)
+            )
+        else:
+            placeholders = ','.join(['?'] * len(consumed_emails))
+            cursor.execute(
+                f'UPDATE accounts SET used = 0 WHERE api_key_id = ? AND email IN ({placeholders})',
+                [api_key_id] + list(consumed_emails)
+            )
+        conn.commit()
+        conn.close()
+        print(f"[QUOTA] Successfully refunded {len(consumed_emails)} quota units for task {task_id}.")
+    except Exception as e:
+        print(f"[QUOTA] Error refunding quota for task {task_id}: {e}")
 
 def login_with_retry_and_link(api_key_id, task_id=None):
     """Compatibility wrapper for obtaining active account."""
@@ -1940,6 +3642,7 @@ def save_b64_to_temp_file(b64_data, suffix=".jpg"):
 
 def process_image_task(task_id, params, api_key_id):
     temp_files = []
+    deducted_accounts = None
     try:
         db.update_task_status(task_id, 'running')
 
@@ -1949,6 +3652,17 @@ def process_image_task(task_id, params, api_key_id):
         aspect_ratio = params.get('size', '1:1')
         resolution = params.get('resolution', '1K')
         batch_size = int(params.get('batch_size', 1))
+
+        # Determine API quota to deduct for image model
+        model_api_credit = 1
+        for m in AVAILABLE_MODELS.get('image', []):
+            if m.get('id') == raw_model or m.get('id') == model:
+                model_api_credit = m.get('credit', 1)
+                break
+        total_quota_to_deduct = model_api_credit * batch_size
+
+        # Kota gorev basinda pesin dusulur
+        deducted_accounts = deduct_api_key_quota(api_key_id, task_id, amount=total_quota_to_deduct)
 
         # Handle reference images (Image-to-Image)
         reference_images = []
@@ -1961,6 +3675,8 @@ def process_image_task(task_id, params, api_key_id):
 
         model_data = IMAGE_MODELS_CONFIG.get(model)
         if not model_data:
+            if deducted_accounts:
+                refund_api_key_quota(api_key_id, deducted_accounts, task_id)
             db.update_task_status(task_id, 'failed')
             db.add_task_log(task_id, "400")
             return
@@ -1977,6 +3693,8 @@ def process_image_task(task_id, params, api_key_id):
             force_new = (attempt > 0)
             member_token, account = get_or_create_active_account(api_key_id, task_id=task_id, force_new=force_new)
             if not member_token:
+                if deducted_accounts:
+                    refund_api_key_quota(api_key_id, deducted_accounts, task_id)
                 db.update_task_status(task_id, 'failed')
                 db.add_task_log(task_id, "503")
                 return
@@ -1999,6 +3717,9 @@ def process_image_task(task_id, params, api_key_id):
                 })
                 db.update_task_token(task_id, token_data)
 
+                # Görevler arası 1 dakika bekleme kuralı
+                wait_for_task_interval(api_key_id)
+
                 result = generate_ai_image_service(
                     member_token=member_token,
                     user_prompt=prompt,
@@ -2018,22 +3739,36 @@ def process_image_task(task_id, params, api_key_id):
                 last_error = e
                 continue
 
-            except AuthExpiredError as e:
-                print(f"[RETRY] Auth token expired for account {account['email']}. Re-logging in...")
-                login_res = login(account['email'], account['password'])
-                if login_res.get("status") == "SUCCESS" and "info" in login_res:
-                    refreshed_token = login_res["info"].get("memberToken")
-                    if refreshed_token:
-                        with ACCOUNT_LOCK:
-                            if api_key_id in ACTIVE_ACCOUNTS:
-                                ACTIVE_ACCOUNTS[api_key_id]["member_token"] = refreshed_token
-                        last_error = e
-                        continue
-                mark_account_exhausted(api_key_id, account['email'])
+            except (AuthExpiredError, requests.exceptions.HTTPError, Exception) as e:
+                is_401 = isinstance(e, AuthExpiredError) or "401" in str(e) or (hasattr(e, 'response') and e.response is not None and e.response.status_code == 401)
+                is_403 = isinstance(e, CreditExhaustedError) or "403" in str(e) or "Fail to verify credit" in str(e) or (hasattr(e, 'response') and e.response is not None and e.response.status_code == 403)
+                if is_403:
+                    print(f"[RETRY] 403 Credit exhausted for account {account['email']} on image task {task_id}: {e}. Rotating to new account...")
+                    mark_account_exhausted(api_key_id, account['email'])
+                    last_error = e
+                    continue
+                if is_401:
+                    print(f"[RETRY] Auth token expired (401) for account {account['email']}. Re-logging in...")
+                    login_res = login(account['email'], account['password'])
+                    if login_res.get("status") == "SUCCESS" and "info" in login_res:
+                        refreshed_token = login_res["info"].get("memberToken")
+                        if refreshed_token:
+                            with ACCOUNT_LOCK:
+                                if api_key_id in ACTIVE_ACCOUNTS:
+                                    ACTIVE_ACCOUNTS[api_key_id]["member_token"] = refreshed_token
+                            last_error = e
+                            continue
+                    print(f"[RETRY] Re-login failed for account {account['email']}. Rotating to fresh account...")
+                    mark_account_exhausted(api_key_id, account['email'])
+                    last_error = e
+                    continue
+                # For any other unhandled exception in the loop
                 last_error = e
-                continue
+                break
 
         if not result:
+            if deducted_accounts:
+                refund_api_key_quota(api_key_id, deducted_accounts, task_id)
             db.update_task_status(task_id, 'failed')
             db.add_task_log(task_id, format_error_code(last_error))
             return
@@ -2059,22 +3794,29 @@ def process_image_task(task_id, params, api_key_id):
 
             if completed_files:
                 db.update_task_status(task_id, 'completed', make_proxy_url(completed_files[0]))
-                deduct_api_key_quota(api_key_id, task_id)
                 post_credits_info = get_member_remaining_credits(current_token)
                 post_credits = post_credits_info.get("total_remain", "?") if post_credits_info else "?"
                 print(f"[RENDER LOG] [IMAGE TASK: {task_id}] [TAMAMLANDI] -> Hesap: {account['email']} | Kalan Kredi: {post_credits}\n")
             else:
+                if deducted_accounts:
+                    refund_api_key_quota(api_key_id, deducted_accounts, task_id)
                 db.update_task_status(task_id, 'failed')
                 db.add_task_log(task_id, "500")
         elif result.get("status") == "Timeout":
+            if deducted_accounts:
+                refund_api_key_quota(api_key_id, deducted_accounts, task_id)
             db.update_task_status(task_id, 'timeout')
             db.add_task_log(task_id, "504")
         else:
+            if deducted_accounts:
+                refund_api_key_quota(api_key_id, deducted_accounts, task_id)
             db.update_task_status(task_id, 'failed')
             db.add_task_log(task_id, format_error_code(result.get('error')))
 
     except Exception as e:
         print(f"[ERROR] Image task {task_id} error: {e}")
+        if deducted_accounts:
+            refund_api_key_quota(api_key_id, deducted_accounts, task_id)
         db.update_task_status(task_id, 'error')
         db.add_task_log(task_id, format_error_code(e))
     finally:
@@ -2087,16 +3829,29 @@ def process_image_task(task_id, params, api_key_id):
 
 def process_video_task(task_id, params, api_key_id):
     temp_files = []
+    deducted_accounts = None
     try:
         db.update_task_status(task_id, 'running')
 
         prompt = params.get('prompt', '')
-        raw_model = params.get('model', 'VEO_3_1')
+        has_start_frame = bool(params.get('start_frame'))
+        default_model = 'sora_2_std' if has_start_frame else 'seedance_2_0_mini'
+        raw_model = params.get('model') or default_model
         model = VIDEO_MODEL_MAPPING.get(raw_model, raw_model)
         aspect_ratio = params.get('size', '16:9')
-        resolution = params.get('resolution', '1080p')
-        duration = int(params.get('duration', 4))
+        resolution = params.get('resolution', '720p')
+        duration = int(params.get('duration', 8 if model == 'sora_2_std' else 10))
         sound = params.get('sound', 'vendor')
+
+        # Determine API quota to deduct for video model
+        model_api_credit = 1
+        for m in AVAILABLE_MODELS.get('video', []):
+            if m.get('id') == raw_model or m.get('id') == model:
+                model_api_credit = m.get('credit', 1)
+                break
+
+        # Kota gorev basinda pesin dusulur
+        deducted_accounts = deduct_api_key_quota(api_key_id, task_id, amount=model_api_credit)
 
         input_mode = "TextToVideo"
         source_image_path = None
@@ -2137,6 +3892,8 @@ def process_video_task(task_id, params, api_key_id):
 
         model_data = VIDEO_MODELS_CONFIG.get(model)
         if not model_data:
+            if deducted_accounts:
+                refund_api_key_quota(api_key_id, deducted_accounts, task_id)
             db.update_task_status(task_id, 'failed')
             db.add_task_log(task_id, "400")
             return
@@ -2150,6 +3907,8 @@ def process_video_task(task_id, params, api_key_id):
             force_new = (attempt > 0)
             member_token, account = get_or_create_active_account(api_key_id, task_id=task_id, force_new=force_new)
             if not member_token:
+                if deducted_accounts:
+                    refund_api_key_quota(api_key_id, deducted_accounts, task_id)
                 db.update_task_status(task_id, 'failed')
                 db.add_task_log(task_id, "503")
                 return
@@ -2172,6 +3931,38 @@ def process_video_task(task_id, params, api_key_id):
                 })
                 db.update_task_token(task_id, token_data)
 
+                # If Sora 2 is invoked without a start frame, auto-generate initial frame from prompt
+                current_source_image_path = source_image_path
+                current_input_mode = input_mode
+                if model == "sora_2_std" and current_input_mode == "TextToVideo" and not current_source_image_path:
+                    try:
+                        print(f"[SORA-2] Auto-generating initial frame for Text-to-Video task {task_id}...")
+                        wait_for_task_interval(api_key_id)
+                        t2i_res = generate_ai_image_service(
+                            member_token=member_token,
+                            user_prompt=prompt,
+                            model_key="NANO_BANANA_2",
+                            aspect_ratio=aspect_ratio,
+                            resolution="1K",
+                            batch_size="1",
+                            task_id=task_id
+                        )
+                        if t2i_res and t2i_res.get("status") == "Done" and t2i_res.get("files"):
+                            img_url = t2i_res["files"][0]
+                            img_resp = requests.get(img_url, timeout=30)
+                            if img_resp.status_code == 200:
+                                temp_auto_img = os.path.join(tempfile.gettempdir(), f"sora_auto_{task_id}.jpg")
+                                with open(temp_auto_img, "wb") as f:
+                                    f.write(img_resp.content)
+                                temp_files.append(temp_auto_img)
+                                current_source_image_path = temp_auto_img
+                                current_input_mode = "ImageToVideo"
+                    except Exception as ex:
+                        print(f"[SORA-2] Auto-frame generation error: {ex}")
+
+                # Görevler arası 1 dakika bekleme kuralı
+                wait_for_task_interval(api_key_id)
+
                 result = generate_ai_video_service(
                     member_token=member_token,
                     user_prompt=prompt,
@@ -2180,8 +3971,8 @@ def process_video_task(task_id, params, api_key_id):
                     resolution=resolution,
                     processing_duration=duration,
                     sound=sound,
-                    effect_mode=input_mode,
-                    source_image_path=source_image_path,
+                    effect_mode=current_input_mode,
+                    source_image_path=current_source_image_path,
                     last_image_path=last_image_path,
                     ref_images=ref_images if ref_images else None,
                     ref_videos=ref_videos if ref_videos else None,
@@ -2197,22 +3988,36 @@ def process_video_task(task_id, params, api_key_id):
                 last_error = e
                 continue
 
-            except AuthExpiredError as e:
-                print(f"[RETRY] Auth token expired for account {account['email']}. Re-logging in...")
-                login_res = login(account['email'], account['password'])
-                if login_res.get("status") == "SUCCESS" and "info" in login_res:
-                    refreshed_token = login_res["info"].get("memberToken")
-                    if refreshed_token:
-                        with ACCOUNT_LOCK:
-                            if api_key_id in ACTIVE_ACCOUNTS:
-                                ACTIVE_ACCOUNTS[api_key_id]["member_token"] = refreshed_token
-                        last_error = e
-                        continue
-                mark_account_exhausted(api_key_id, account['email'])
+            except (AuthExpiredError, requests.exceptions.HTTPError, Exception) as e:
+                is_401 = isinstance(e, AuthExpiredError) or "401" in str(e) or (hasattr(e, 'response') and e.response is not None and e.response.status_code == 401)
+                is_403 = isinstance(e, CreditExhaustedError) or "403" in str(e) or "Fail to verify credit" in str(e) or (hasattr(e, 'response') and e.response is not None and e.response.status_code == 403)
+                if is_403:
+                    print(f"[RETRY] 403 Credit exhausted for account {account['email']} on video task {task_id}: {e}. Rotating to new account...")
+                    mark_account_exhausted(api_key_id, account['email'])
+                    last_error = e
+                    continue
+                if is_401:
+                    print(f"[RETRY] Auth token expired (401) for account {account['email']}. Re-logging in...")
+                    login_res = login(account['email'], account['password'])
+                    if login_res.get("status") == "SUCCESS" and "info" in login_res:
+                        refreshed_token = login_res["info"].get("memberToken")
+                        if refreshed_token:
+                            with ACCOUNT_LOCK:
+                                if api_key_id in ACTIVE_ACCOUNTS:
+                                    ACTIVE_ACCOUNTS[api_key_id]["member_token"] = refreshed_token
+                            last_error = e
+                            continue
+                    print(f"[RETRY] Re-login failed for account {account['email']}. Rotating to fresh account...")
+                    mark_account_exhausted(api_key_id, account['email'])
+                    last_error = e
+                    continue
+                # For any other unhandled exception in the loop
                 last_error = e
-                continue
+                break
 
         if not result:
+            if deducted_accounts:
+                refund_api_key_quota(api_key_id, deducted_accounts, task_id)
             db.update_task_status(task_id, 'failed')
             db.add_task_log(task_id, format_error_code(last_error))
             return
@@ -2239,22 +4044,26 @@ def process_video_task(task_id, params, api_key_id):
 
             if video_file:
                 db.update_task_status(task_id, 'completed', make_proxy_url(video_file))
-                deduct_api_key_quota(api_key_id, task_id)
             else:
                 db.update_task_status(task_id, 'completed', make_proxy_url(completed_files[0]) if completed_files else "")
-                deduct_api_key_quota(api_key_id, task_id)
             post_credits_info = get_member_remaining_credits(current_token)
             post_credits = post_credits_info.get("total_remain", "?") if post_credits_info else "?"
             print(f"[RENDER LOG] [VIDEO TASK: {task_id}] [TAMAMLANDI] -> Hesap: {account['email']} | Kalan Kredi: {post_credits}\n")
         elif result.get("status") == "Timeout":
+            if deducted_accounts:
+                refund_api_key_quota(api_key_id, deducted_accounts, task_id)
             db.update_task_status(task_id, 'timeout')
             db.add_task_log(task_id, "504")
         else:
+            if deducted_accounts:
+                refund_api_key_quota(api_key_id, deducted_accounts, task_id)
             db.update_task_status(task_id, 'failed')
             db.add_task_log(task_id, format_error_code(result.get('error')))
 
     except Exception as e:
         print(f"[ERROR] Video task {task_id} error: {e}")
+        if deducted_accounts:
+            refund_api_key_quota(api_key_id, deducted_accounts, task_id)
         db.update_task_status(task_id, 'error')
         db.add_task_log(task_id, format_error_code(e))
     finally:
