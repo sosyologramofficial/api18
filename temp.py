@@ -77,8 +77,8 @@ WHITELIST_DOMAINS = [
     #"howtageek.com",
     #"happypetcorner.com",
     #"skinnytastea.com",
-    "ambitiouskitchena.com",
-    "bitesofwellnessa.com",
+    #"ambitiouskitchena.com",
+    #"bitesofwellnessa.com", (aktif)
     "cottercruncha.com",
     "eatingbirdfooda.com",
     "foodfaithfitnessa.com",
