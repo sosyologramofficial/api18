@@ -79,8 +79,8 @@ WHITELIST_DOMAINS = [
     #"skinnytastea.com",
     #"ambitiouskitchena.com",
     #"bitesofwellnessa.com", (aktif)
-    "cottercruncha.com",
-    "eatingbirdfooda.com",
+    #"cottercruncha.com",
+    #"eatingbirdfooda.com",
     "foodfaithfitnessa.com",
     "foodpoliticsa.com",
     "healthyrecipesblogsa.com",
