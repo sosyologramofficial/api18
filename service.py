@@ -3195,19 +3195,19 @@ def generate_ai_video_service(
 
 ACCOUNT_CONFIG = {
     # İki yeni hesap açılışı arasındaki minimum bekleme süresi (sn) [2 dakika]:
-    "account_creation_interval_sec": 120,
+    "account_creation_interval_sec": 200,
 
     # İki görev gönderimi arasındaki minimum bekleme süresi (sn) [1 dakika]:
-    "task_interval_sec": 60,
+    "task_interval_sec": 200,
 
     # Yeni hesap açma başarısız olursa maksimum deneme sayısı:
     "max_create_retries": 3,
 
     # Başarısız hesap açma denemeleri arasındaki bekleme süresi (sn) [1 dakika]:
-    "create_retry_delay_sec": 60,
+    "create_retry_delay_sec": 200,
 
     # Hata durumlarında (403 kredi bitti, 401 token, DB login) YENİ HESAP AÇMAYA geçmeden önceki bekleme süresi (sn) [1 dakika]:
-    "error_rotation_delay_sec": 60,
+    "error_rotation_delay_sec": 200,
 }
 
 ACTIVE_ACCOUNTS = {} # {api_key_id: {"email": email, "password": password, "member_token": token, "timestamp": time.time()}}
